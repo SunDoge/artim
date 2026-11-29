@@ -495,6 +495,39 @@ fn skills_exports_the_embedded_document_without_loading_settings() {
 }
 
 #[test]
+fn shell_completion_generates_a_script_and_answers_its_requests() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join(".artim");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(config.join("config.toml"), "[invalid").unwrap();
+
+    let command = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_artim"))
+            .current_dir(directory.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let script = command(&["completion", "fish"]);
+    assert!(script.contains("artim' __complete_word__ --shell fish"));
+
+    let candidates = command(&["__complete_word__", "--shell", "fish", "--line", "artim mo"]);
+    assert!(
+        candidates
+            .lines()
+            .any(|line| line.split('\t').next() == Some("models"))
+    );
+}
+
+#[test]
 fn cli_rejects_invalid_or_conflicting_version_filters() {
     let directory = tempfile::tempdir().unwrap();
     let registry = directory.path().join("registry");

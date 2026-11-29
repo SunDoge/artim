@@ -10,13 +10,20 @@ Install Artim with mise. The GitHub backend selects the archive for your OS and
 architecture.
 
 ```bash
-mise use -g github:SunDoge/artim@0.1.1
+mise use -g github:SunDoge/artim
 mise exec -- artim --version
 ```
 
 You can also download an archive for Linux, macOS, or Windows and add the
 extracted `artim` or `artim.exe` to your `PATH`.
 [GitHub Releases](https://github.com/SunDoge/artim/releases)
+
+With a build that includes `completion` on your shell's `PATH`, run the command
+below with your shell name and follow the printed setup instructions.
+
+```bash
+artim completion zsh --install
+```
 
 Source installation requires Rust 1.95 or newer:
 

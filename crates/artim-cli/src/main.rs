@@ -16,10 +16,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use usage_rs::{Args, Cli, Config, Subcommands, ValueEnum};
+use usage_rs::{Args, Cli, Config, Subcommands, ValueEnum, completion::Completion};
 
 #[derive(Debug, Cli)]
-#[usage(bin = "artim", version = env!("CARGO_PKG_VERSION"), about = "Publish, plan, and download artifacts")]
+#[usage(bin = "artim", version = env!("CARGO_PKG_VERSION"), about = "Publish, plan, and download artifacts", completion)]
 struct App {
     /// Registry directory
     #[usage(long, global)]
@@ -51,6 +51,8 @@ enum Command {
     Pull(Pull),
     Schema(SchemaCommand),
     Skills(Skills),
+    /// Generate or install shell completions
+    Completion(Completion),
 }
 
 /// Operational settings loaded from environment variables and `.artim/config.toml`.
@@ -515,6 +517,8 @@ enum Error {
         source: std::io::Error,
         output: &'static str,
     },
+    #[snafu(display("could not generate or install shell completions: {source}"))]
+    Completion { source: usage_rs::completion::Error },
     #[snafu(display("could not determine the current directory"))]
     CurrentDirectory { source: std::io::Error },
     #[snafu(display("registry operation failed: {source}"))]
@@ -615,6 +619,11 @@ async fn main() {
 
 async fn entrypoint() -> Result<(), Error> {
     let app = App::parse();
+    if let Command::Completion(command) = &app.command {
+        return command
+            .run("artim", &mut std::io::stdout().lock())
+            .context(CompletionSnafu);
+    }
     if matches!(app.command, Command::Skills(_)) {
         let mut stdout = std::io::stdout().lock();
         stdout
@@ -658,7 +667,7 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
     }
     let writer = RegistryWriter::open_local(&registry_root);
     match app.command {
-        Command::Init(_) | Command::Skills(_) => unreachable!(),
+        Command::Init(_) | Command::Skills(_) | Command::Completion(_) => unreachable!(),
         Command::Add(command) => {
             let bytes = tokio::fs::read(&command.file).await.context(ReadSnafu {
                 path: &command.file,

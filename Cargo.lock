@@ -3604,6 +3604,16 @@ dependencies = [
  "usage-argv",
  "usage-config",
  "usage-derive",
+ "usage-test",
+]
+
+[[package]]
+name = "usage-test"
+version = "7.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "300900090803c08c8f04456302ed54aa2f32da5caa4cdbbeb1607a9ec7dd313d"
+dependencies = [
+ "usage-argv",
 ]
 
 [[package]]
