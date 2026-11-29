@@ -19,7 +19,6 @@ use artim_writer::{
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::TryStreamExt;
-use git2::{Cred, CredentialType, Direction, ProxyOptions, RemoteCallbacks};
 
 use reqwest::{
     Client, StatusCode,
@@ -81,10 +80,6 @@ pub enum Error {
     RejectedLfsObject { oid: String, reason: String },
     #[snafu(display("ModelScope revision {revision:?} does not exist"))]
     MissingRevision { revision: String },
-    #[snafu(display("failed to resolve ModelScope Git revision"))]
-    Git { source: git2::Error },
-    #[snafu(display("ModelScope revision resolver task failed"))]
-    Task { source: tokio::task::JoinError },
     #[snafu(display("could not import ModelScope file {path:?}: {source}"))]
     ManagedImport {
         source: artim_writer::Error,
@@ -155,15 +150,8 @@ pub async fn import_model(
         }
         .fail();
     }
-    let commit = resolve_revision(
-        DEFAULT_ENDPOINT,
-        repository,
-        revision,
-        token.map(str::to_owned),
-        proxy.map(str::to_owned),
-    )
-    .await?;
     let client = build_client(token, proxy)?;
+    let commit = resolve_revision(&client, DEFAULT_ENDPOINT, repository, revision).await?;
     let entries = list_entries(&client, DEFAULT_ENDPOINT, repository, &commit).await?;
     let source = ArtifactSource {
         repository_uri: format!("{DEFAULT_ENDPOINT}/models/{repository}"),
@@ -366,14 +354,9 @@ impl ModelScopePublisher {
             .iter()
             .map(|key| publication_file(&self.source_root, &self.prefix, key))
             .collect::<Result<Vec<_>>>()?;
-        let parent = resolve_revision(
-            &self.endpoint,
-            &self.repository_id,
-            &self.branch,
-            Some(self.token.clone()),
-            self.proxy.clone(),
-        )
-        .await?;
+        let branch = format!("refs/heads/{}", self.branch);
+        let parent =
+            resolve_revision(&client, &self.endpoint, &self.repository_id, &branch).await?;
         let existing = list_paths(&client, &self.endpoint, &self.repository_id, &parent).await?;
 
         let mut pending = Vec::new();
@@ -532,16 +515,11 @@ impl ModelScopeCheckout {
     pub async fn open_store(&self) -> Result<ModelScopeReadStore> {
         validate_repo_id(&self.repository_id)?;
         validate_prefix(&self.prefix)?;
-        let commit_id = resolve_revision(
-            &self.endpoint,
-            &self.repository_id,
-            &self.revision,
-            self.token.clone(),
-            self.proxy.clone(),
-        )
-        .await?;
+        let client = build_client(self.token.as_deref(), self.proxy.as_deref())?;
+        let commit_id =
+            resolve_revision(&client, &self.endpoint, &self.repository_id, &self.revision).await?;
         Ok(ModelScopeReadStore {
-            client: build_client(self.token.as_deref(), self.proxy.as_deref())?,
+            client,
             endpoint: self.endpoint.clone(),
             repository_id: self.repository_id.clone(),
             cache: LocalStore::new(
@@ -933,51 +911,56 @@ async fn download_response(
 }
 
 async fn resolve_revision(
+    client: &Client,
     endpoint: &str,
     repository_id: &str,
     revision: &str,
-    token: Option<String>,
-    proxy: Option<String>,
 ) -> Result<String> {
-    if revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if is_commit_id(revision) {
         return Ok(revision.to_owned());
     }
-    let url = format!("{endpoint}/models/{repository_id}.git");
-    let revision = revision.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let mut remote = git2::Remote::create_detached(url).context(GitSnafu)?;
-        let mut callbacks = RemoteCallbacks::new();
-        callbacks.credentials(move |_url, username, allowed| {
-            if allowed.contains(CredentialType::USER_PASS_PLAINTEXT)
-                && let Some(token) = token.as_deref()
-            {
-                return Cred::userpass_plaintext(username.unwrap_or("oauth2"), token);
-            }
-            if allowed.contains(CredentialType::USERNAME) {
-                return Cred::username(username.unwrap_or("oauth2"));
-            }
-            Cred::default()
-        });
-        let proxy = proxy.map(|url| {
-            let mut options = ProxyOptions::new();
-            options.url(&url);
-            options
-        });
-        let connection = remote
-            .connect_auth(Direction::Fetch, Some(callbacks), proxy)
-            .context(GitSnafu)?;
-        let branch = format!("refs/heads/{revision}");
-        let tag = format!("refs/tags/{revision}");
-        connection
-            .list()
-            .context(GitSnafu)?
-            .iter()
-            .find(|head| head.name() == branch || head.name() == tag)
-            .map(|head| head.oid().to_string())
-            .context(MissingRevisionSnafu { revision })
-    })
-    .await
-    .context(TaskSnafu)?
+    if revision.trim().is_empty() {
+        return MissingRevisionSnafu { revision }.fail();
+    }
+
+    const OPERATION: &str = "resolving repository revision";
+    let url = format!("{endpoint}/api/v1/models/{repository_id}/commits");
+    // This API uses Ref. Revision is the key for file requests and is ignored here.
+    let response = client
+        .get(url)
+        .query(&[("Ref", revision), ("PageNumber", "1"), ("PageSize", "1")])
+        .send()
+        .await
+        .context(HttpSnafu {
+            operation: OPERATION,
+        })?;
+    let value = response_json(response, OPERATION).await?;
+    let data = unwrap_data(&value);
+    let commits = data.get("Commit").context(InvalidResponseSnafu {
+        operation: OPERATION,
+    })?;
+    if commits.is_null() {
+        return MissingRevisionSnafu { revision }.fail();
+    }
+    let first = commits
+        .as_array()
+        .context(InvalidResponseSnafu {
+            operation: OPERATION,
+        })?
+        .first()
+        .context(MissingRevisionSnafu { revision })?;
+    first
+        .get("Id")
+        .and_then(Value::as_str)
+        .filter(|id| is_commit_id(id))
+        .map(str::to_owned)
+        .context(InvalidResponseSnafu {
+            operation: OPERATION,
+        })
+}
+
+fn is_commit_id(revision: &str) -> bool {
+    revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[derive(Clone, Debug)]
@@ -1094,6 +1077,78 @@ async fn verify_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn commits_api_resolves_named_refs_and_rejects_missing_refs() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+
+        const SHA: &str = "1234567890abcdef1234567890abcdef12345678";
+        const OPERATION: &str = "resolving repository revision";
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (name, commits) in [
+                ("refs%2Fheads%2Fdev", json!([{"Id": SHA}])),
+                ("v1.0.0", json!([{"Id": SHA}])),
+                ("missing", Value::Null),
+                ("malformed", json!([{"Id": "master"}])),
+            ] {
+                let (mut connection, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut connection);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line.trim_end(),
+                    format!(
+                        "GET /api/v1/models/owner/model/commits?Ref={name}&PageNumber=1&PageSize=1 HTTP/1.1"
+                    )
+                );
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = json!({"Success": true, "Data": {"Commit": commits}}).to_string();
+                write!(
+                    connection,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        for revision in ["refs/heads/dev", "v1.0.0"] {
+            assert_eq!(
+                resolve_revision(&client, &endpoint, "owner/model", revision)
+                    .await
+                    .unwrap(),
+                SHA
+            );
+        }
+        assert!(matches!(
+            resolve_revision(&client, &endpoint, "owner/model", "missing").await,
+            Err(Error::MissingRevision { revision }) if revision == "missing"
+        ));
+        assert!(matches!(
+            resolve_revision(&client, &endpoint, "owner/model", "malformed").await,
+            Err(Error::InvalidResponse {
+                operation: OPERATION
+            })
+        ));
+        server.join().unwrap();
+        assert_eq!(
+            resolve_revision(&client, &endpoint, "owner/model", SHA)
+                .await
+                .unwrap(),
+            SHA
+        );
+    }
 
     #[test]
     fn validates_repository_ids_and_prefixes() {

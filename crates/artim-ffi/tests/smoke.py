@@ -3,8 +3,6 @@
 import ctypes
 import hashlib
 import json
-import shutil
-import subprocess
 import sys
 import tempfile
 from functools import partial
@@ -117,34 +115,6 @@ def stage(lib, writer, identifier, version, name, blob):
     )
 
 
-def check_git(lib, writer, snapshot, root):
-    if not shutil.which("git") or not shutil.which("git-lfs"):
-        print("Skipped local Git/LFS ABI test. Install git and git-lfs to enable it.")
-        return
-    remote = root / "remote.git"
-    subprocess.run(["git", "init", "--bare", "--quiet", str(remote)], check=True)
-    target = encode(
-        {
-            "backend": "git_lfs",
-            "remote": remote.as_uri(),
-            "checkout": str(root / "checkout"),
-        }
-    )
-    assert (
-        "no longer current"
-        in call(lib, "writer_publish_to", writer, b"stale-snapshot", target, status=2)[
-            "message"
-        ]
-    )
-    receipt = call(lib, "writer_publish_to", writer, snapshot.encode(), target)
-    revision = subprocess.check_output(
-        ["git", "-C", str(remote), "rev-parse", "refs/heads/main"], text=True
-    ).strip()
-    assert receipt["revision"] == revision
-    assert receipt["snapshot_id"] == snapshot
-    assert receipt["backend"] == "git_lfs"
-
-
 def exercise(lib, root):
     writer = Handle()
     reader = Handle()
@@ -194,7 +164,16 @@ def exercise(lib, root):
         )
         second = call(lib, "writer_publish", writer)
         assert second["sequence"] == first["sequence"] + 1
-        check_git(lib, writer, second["snapshot_id"], root)
+        if lib.artim_abi_features() & 16:
+            stale = call(
+                lib,
+                "writer_publish_to",
+                writer,
+                first["snapshot_id"].encode(),
+                b'{"backend":"s3","url":"s3://test-bucket/test"}',
+                status=2,
+            )
+            assert "no longer current" in stale["message"]
         if not lib.artim_abi_features() & 4:
             call(
                 lib,

@@ -4,11 +4,11 @@ use artim_huggingface::{
     HuggingFaceCheckout, HuggingFaceModelImportSpec, HuggingFaceModelImporter, HuggingFacePublisher,
 };
 use artim_modelscope::{ModelScopeCheckout, ModelScopePublisher, ModelScopeReadStore};
-use artim_writer::{GitLfsCheckout, GitLfsPublisher, RegistryWriter};
+use artim_writer::RegistryWriter;
 
 use artim_reader::{ArtimReader, DownloadEvent, ModelVersion, ModelVersionFilter, ReaderBuilder};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, Snafu};
 use std::{
     collections::HashMap,
@@ -39,7 +39,6 @@ enum Command {
     Publish(Box<Publish>),
     #[cfg(feature = "s3")]
     PublishS3(PublishS3),
-    SyncGit(SyncGit),
     SyncHf(SyncHf),
     SyncModelscope(SyncModelscope),
     Status(Status),
@@ -51,6 +50,7 @@ enum Command {
     Plan(Plan),
     Pull(Pull),
     Schema(SchemaCommand),
+    Skills(Skills),
 }
 
 /// Operational settings loaded from environment variables and `.artim/config.toml`.
@@ -174,21 +174,6 @@ struct ImportHf {
 /// Publish staged events as a new immutable snapshot
 #[derive(Debug, Args)]
 struct Publish {
-    /// Also publish the resulting snapshot to this Git/LFS remote
-    #[usage(long)]
-    git_remote: Option<String>,
-    /// Dedicated local checkout used to prepare the Git publication
-    #[usage(long)]
-    git_cache: Option<PathBuf>,
-    /// Remote branch used as the publication pointer
-    #[usage(long, default = "main")]
-    git_branch: String,
-    /// Directory prefix inside the Git repository
-    #[usage(long, default = "refnix")]
-    git_prefix: String,
-    /// Require the remote branch to still point at this commit
-    #[usage(long)]
-    expected_parent: Option<String>,
     /// Also publish the resulting snapshot to this Hugging Face model repository (owner/name)
     #[usage(long)]
     hf_repo: Option<String>,
@@ -219,7 +204,7 @@ struct Publish {
     /// Directory prefix inside the ModelScope repository
     #[usage(long, default = "refnix")]
     modelscope_prefix: String,
-    /// HTTP(S) proxy URL used for ModelScope API and Git revision traffic
+    /// HTTP(S) proxy URL used for ModelScope API traffic
     #[usage(long)]
     modelscope_proxy: Option<String>,
 }
@@ -229,16 +214,6 @@ struct Publish {
 struct PublishS3 {
     /// Destination s3://bucket[/prefix]. Connection settings use AWS environment variables.
     target: String,
-}
-/// Materialize a published Git/LFS registry into a local checkout
-#[derive(Debug, Args)]
-struct SyncGit {
-    remote: String,
-    destination: PathBuf,
-    #[usage(long, default = "main")]
-    branch: String,
-    #[usage(long, default = "refnix")]
-    prefix: String,
 }
 /// Materialize a commit-pinned Hugging Face registry into a local directory
 #[derive(Debug, Args)]
@@ -268,7 +243,11 @@ struct SyncModelscope {
 }
 /// Print the current snapshot
 #[derive(Debug, Args)]
-struct Status;
+struct Status {
+    /// Print the snapshot ID and sequence as JSON
+    #[usage(long)]
+    json: bool,
+}
 /// Inspect an object by ID
 #[derive(Debug, Args)]
 struct Inspect {
@@ -278,6 +257,9 @@ struct Inspect {
     /// Print the JSON Schema attached to this object.
     #[usage(long)]
     schema: bool,
+    /// Include the record ID, kind, and snapshot ID in the JSON output
+    #[usage(long)]
+    json: bool,
 }
 /// Run one read-only SQL query against models or model_files and print JSON
 #[cfg(feature = "sql")]
@@ -291,6 +273,9 @@ struct SqlCommand {
     snapshot: Option<String>,
     #[usage(long)]
     proxy: Option<String>,
+    /// Print compact JSON
+    #[usage(long)]
+    json: bool,
 }
 
 /// List model versions with their variants, input resolutions, and download sizes
@@ -307,7 +292,7 @@ struct Models {
     /// Match versions greater than or equal to this SemVer version
     #[usage(long)]
     min_version: Option<String>,
-    /// Print complete documents, including project-defined fields.
+    /// Print model records with IDs and the pinned snapshot as JSON
     #[usage(long)]
     json: bool,
     #[usage(long)]
@@ -327,6 +312,9 @@ struct GroupSource {
     cache: Option<PathBuf>,
     #[usage(long)]
     proxy: Option<String>,
+    /// Print machine-readable JSON with the pinned snapshot
+    #[usage(long)]
+    json: bool,
 }
 
 /// Resolve a group to its exact files and loading entrypoints as JSON
@@ -368,6 +356,9 @@ struct Pull {
     /// Override the HTTP(S) proxy
     #[usage(long)]
     proxy: Option<String>,
+    /// Print the installation result as JSON
+    #[usage(long)]
+    json: bool,
 }
 
 enum PullSelector<'a> {
@@ -379,6 +370,53 @@ enum PullSelector<'a> {
     Id(&'a str),
     #[cfg(feature = "sql")]
     Sql(&'a str),
+}
+
+/// Print the Artim agent skill as a SKILL.md document
+#[derive(Debug, Args)]
+struct Skills;
+
+#[derive(Serialize)]
+struct ModelListing<'a> {
+    snapshot_id: &'a str,
+    models: &'a [ModelRecord],
+}
+
+#[derive(Serialize)]
+struct GroupListing<'a> {
+    snapshot_id: &'a str,
+    groups: &'a [artim_reader::ListedGroup],
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum InspectedRecord<'a> {
+    Model {
+        snapshot_id: &'a str,
+        #[serde(flatten)]
+        record: &'a ModelRecord,
+    },
+    Group {
+        snapshot_id: &'a str,
+        id: &'a str,
+        manifest: &'a ModelGroup,
+    },
+}
+
+#[derive(Serialize)]
+struct InstallationOutput<'a> {
+    snapshot_id: &'a str,
+    destination: &'a Path,
+    files: usize,
+    #[serde(flatten)]
+    artifact: InstalledArtifact<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum InstalledArtifact<'a> {
+    Model { id: &'a str },
+    Group { group_id: &'a str, models: usize },
 }
 
 /// Generate a machine-readable schema for Artim files
@@ -472,16 +510,17 @@ enum Error {
     ConfigRead {
         source: usage_rs::config::ReadErrors,
     },
+    #[snafu(display("could not write {output} to standard output: {source}"))]
+    Stdout {
+        source: std::io::Error,
+        output: &'static str,
+    },
     #[snafu(display("could not determine the current directory"))]
     CurrentDirectory { source: std::io::Error },
     #[snafu(display("registry operation failed: {source}"))]
     Registry { source: artim_core::registry::Error },
     #[snafu(display("registry write failed: {source}"))]
     Writer { source: artim_writer::Error },
-    #[snafu(display("Git/LFS publication failed: {source}"))]
-    GitLfs {
-        source: artim_writer::git_lfs::Error,
-    },
     #[cfg(feature = "s3")]
     #[snafu(display("S3 configuration failed: {source}"))]
     S3 { source: artim_core::s3::Error },
@@ -575,8 +614,19 @@ async fn main() {
 }
 
 async fn entrypoint() -> Result<(), Error> {
-    let settings = load_settings()?;
-    run(App::parse(), settings).await
+    let app = App::parse();
+    if matches!(app.command, Command::Skills(_)) {
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(include_bytes!("../skills/artim/SKILL.md"))
+            .context(StdoutSnafu {
+                output: "the Artim skill",
+            })?;
+        return stdout.flush().context(StdoutSnafu {
+            output: "the Artim skill",
+        });
+    }
+    run(app, load_settings()?).await
 }
 
 fn load_settings() -> Result<Settings, Error> {
@@ -608,7 +658,7 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
     }
     let writer = RegistryWriter::open_local(&registry_root);
     match app.command {
-        Command::Init(_) => unreachable!(),
+        Command::Init(_) | Command::Skills(_) => unreachable!(),
         Command::Add(command) => {
             let bytes = tokio::fs::read(&command.file).await.context(ReadSnafu {
                 path: &command.file,
@@ -879,21 +929,6 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
         Command::Publish(command) => {
             let snapshot = writer.publish().await.context(WriterSnafu)?;
             println!("{} sequence={}", snapshot.snapshot_id, snapshot.sequence);
-            if let Some(remote) = command.git_remote {
-                let cache = command
-                    .git_cache
-                    .unwrap_or_else(|| registry_root.join(".artim-git-cache"));
-                let publication = GitLfsPublisher::new(&registry_root, cache, remote)
-                    .branch(command.git_branch)
-                    .prefix(command.git_prefix)
-                    .publish(&snapshot, command.expected_parent.as_deref())
-                    .await
-                    .context(GitLfsSnafu)?;
-                println!(
-                    "git commit={} branch={}",
-                    publication.commit_oid, publication.branch
-                );
-            }
             if let Some(repository_id) = command.hf_repo {
                 let token = std::env::var("HF_TOKEN").context(MissingHuggingFaceTokenSnafu)?;
                 let cache = command
@@ -952,23 +987,6 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                 snapshot.snapshot_id, snapshot.sequence, command.target
             );
         }
-        Command::SyncGit(command) => {
-            let root = GitLfsCheckout::new(command.destination, command.remote)
-                .branch(command.branch)
-                .prefix(command.prefix)
-                .sync()
-                .await
-                .context(GitLfsSnafu)?;
-            let reader = SnapshotReader::open_local(&root, None)
-                .await
-                .context(RegistrySnafu)?;
-            println!(
-                "{} snapshot={} sequence={}",
-                root.display(),
-                reader.snapshot().snapshot_id,
-                reader.snapshot().sequence
-            );
-        }
         Command::SyncHf(command) => {
             let token = std::env::var("HF_TOKEN").ok();
             let cache = command
@@ -1017,13 +1035,20 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                 commit
             );
         }
-        Command::Status(_) => {
+        Command::Status(command) => {
             let reader = reader(&registry_root, None).await?;
-            println!(
-                "{} sequence={}",
-                reader.snapshot().snapshot_id,
-                reader.snapshot().sequence
-            );
+            let snapshot = reader.snapshot();
+            if command.json {
+                print_json(
+                    &serde_json::json!({
+                        "snapshot_id": snapshot.snapshot_id,
+                        "sequence": snapshot.sequence,
+                    }),
+                    true,
+                )?;
+            } else {
+                println!("{} sequence={}", snapshot.snapshot_id, snapshot.sequence);
+            }
         }
         Command::Inspect(command) => {
             let reader = reader(&registry_root, command.snapshot.as_deref()).await?;
@@ -1034,10 +1059,17 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                         .ok_or(Error::NoDocumentSchema { id: command.id })?;
                     return write_schema(schema.as_bytes(), None).await;
                 }
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&record.model).context(DocumentSnafu)?
-                );
+                if command.json {
+                    print_json(
+                        &InspectedRecord::Model {
+                            snapshot_id: &reader.snapshot().snapshot_id,
+                            record: &record,
+                        },
+                        true,
+                    )?;
+                } else {
+                    print_json(&record.model, false)?;
+                }
             } else if !command.schema
                 && let Some(group) = reader
                     .groups()
@@ -1046,10 +1078,18 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                     .iter()
                     .find(|group| group.id == command.id)
             {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&group.manifest).context(DocumentSnafu)?
-                );
+                if command.json {
+                    print_json(
+                        &InspectedRecord::Group {
+                            snapshot_id: &reader.snapshot().snapshot_id,
+                            id: &group.id,
+                            manifest: &group.manifest,
+                        },
+                        true,
+                    )?;
+                } else {
+                    print_json(&group.manifest, false)?;
+                }
             } else {
                 return MissingRecordSnafu { id: command.id }.fail();
             }
@@ -1072,7 +1112,7 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                     )
                     .await
                     .context(ReaderSnafu)?;
-                    return print_sql_result(&result);
+                    return print_json(&result, command.json);
                 }
                 let proxy = command.proxy.or(settings.reader_proxy);
                 if let Some(source) = url.strip_prefix("ms://") {
@@ -1116,7 +1156,7 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                 .await
                 .context(ReaderSnafu)?
             };
-            print_sql_result(&output)?;
+            print_json(&output, command.json)?;
         }
         Command::Models(command) => {
             let filter = match (command.version, command.min_version) {
@@ -1132,33 +1172,36 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                     .then(|| settings.registry_url.clone())
                     .flatten()
             });
-            let objects = if let Some(url) = remote {
-                open_remote_reader(
+            let (snapshot_id, objects) = if let Some(url) = remote {
+                let reader = open_remote_reader(
                     &url,
                     ArtimReader::builder(&url),
                     command.snapshot,
                     settings.reader_cache,
                     command.proxy.or(settings.reader_proxy),
                 )
-                .await?
-                .find_models(command.name.as_deref(), filter.as_ref())
-                .await
-                .context(ReaderSnafu)?
+                .await?;
+                let objects = reader
+                    .find_models(command.name.as_deref(), filter.as_ref())
+                    .await
+                    .context(ReaderSnafu)?;
+                (reader.snapshot().snapshot_id.clone(), objects)
             } else {
                 let reader = reader(&registry_root, command.snapshot.as_deref()).await?;
-                artim_reader::find_models(&reader, command.name.as_deref(), filter.as_ref())
-                    .await
-                    .context(ReaderSnafu)?
+                let objects =
+                    artim_reader::find_models(&reader, command.name.as_deref(), filter.as_ref())
+                        .await
+                        .context(ReaderSnafu)?;
+                (reader.snapshot().snapshot_id.clone(), objects)
             };
             if command.json {
-                let documents = objects
-                    .iter()
-                    .map(|record| &record.model)
-                    .collect::<Vec<_>>();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&documents).context(DocumentSnafu)?
-                );
+                print_json(
+                    &ModelListing {
+                        snapshot_id: &snapshot_id,
+                        models: &objects,
+                    },
+                    true,
+                )?;
             } else {
                 print_models(&objects)?;
             }
@@ -1222,19 +1265,48 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                         .download_model_group(id, &destination)
                         .await
                         .context(ReaderSnafu)?;
-                    println!(
-                        "{id} models={} destination={}",
-                        models.len(),
-                        destination.display()
-                    );
+                    if command.json {
+                        print_json(
+                            &InstallationOutput {
+                                snapshot_id: &reader.snapshot().snapshot_id,
+                                destination: &destination,
+                                files: models.iter().map(|model| model.blobs.len()).sum(),
+                                artifact: InstalledArtifact::Group {
+                                    group_id: id,
+                                    models: models.len(),
+                                },
+                            },
+                            true,
+                        )?;
+                    } else {
+                        println!(
+                            "{id} models={} destination={}",
+                            models.len(),
+                            destination.display()
+                        );
+                    }
                 }
                 PullSelector::Id(id) => {
-                    pull_by_id(&reader, id, command.output, &settings.download_dir).await?;
+                    pull_by_id(
+                        &reader,
+                        id,
+                        command.output,
+                        &settings.download_dir,
+                        command.json,
+                    )
+                    .await?;
                 }
                 #[cfg(feature = "sql")]
                 PullSelector::Sql(query) => {
                     let id = reader.select_model_id(query).await.context(ReaderSnafu)?;
-                    pull_by_id(&reader, &id, command.output, &settings.download_dir).await?;
+                    pull_by_id(
+                        &reader,
+                        &id,
+                        command.output,
+                        &settings.download_dir,
+                        command.json,
+                    )
+                    .await?;
                 }
                 PullSelector::Version { name, version } => {
                     let destination = command.output.unwrap_or_else(|| {
@@ -1247,11 +1319,20 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                         .download_model_version(name, version, &destination)
                         .await
                         .context(ReaderSnafu)?;
-                    println!(
-                        "{name} version={version} files={} destination={}",
-                        downloaded.blobs.len(),
-                        destination.display()
-                    );
+                    if command.json {
+                        print_model_installation(
+                            &reader,
+                            &downloaded.model.object_id,
+                            &destination,
+                            downloaded.blobs.len(),
+                        )?;
+                    } else {
+                        println!(
+                            "{name} version={version} files={} destination={}",
+                            downloaded.blobs.len(),
+                            destination.display()
+                        );
+                    }
                 }
             }
         }
@@ -1271,18 +1352,40 @@ async fn pull_by_id(
     id: &str,
     output: Option<PathBuf>,
     download_dir: &Path,
+    json: bool,
 ) -> Result<(), Error> {
     let destination = output.unwrap_or_else(|| download_dir.join(safe_path_component(id)));
     let blobs = reader
         .download_model(id, &destination)
         .await
         .context(ReaderSnafu)?;
-    println!(
-        "{id} files={} destination={}",
-        blobs.len(),
-        destination.display()
-    );
-    Ok(())
+    if json {
+        print_model_installation(reader, id, &destination, blobs.len())
+    } else {
+        println!(
+            "{id} files={} destination={}",
+            blobs.len(),
+            destination.display()
+        );
+        Ok(())
+    }
+}
+
+fn print_model_installation(
+    reader: &ArtimReader,
+    id: &str,
+    destination: &Path,
+    files: usize,
+) -> Result<(), Error> {
+    print_json(
+        &InstallationOutput {
+            snapshot_id: &reader.snapshot().snapshot_id,
+            destination,
+            files,
+            artifact: InstalledArtifact::Model { id },
+        },
+        true,
+    )
 }
 
 async fn print_group_info(
@@ -1297,7 +1400,7 @@ async fn print_group_info(
             .then(|| settings.registry_url.clone())
             .flatten()
     });
-    let output = if let Some(url) = remote {
+    if let Some(url) = remote {
         let reader = open_remote_reader(
             &url,
             ArtimReader::builder(&url),
@@ -1307,38 +1410,56 @@ async fn print_group_info(
         )
         .await?;
         if let Some(id) = group_id {
-            serde_json::to_string_pretty(&reader.group_plan(id).await.context(ReaderSnafu)?)
+            print_json(
+                &reader.group_plan(id).await.context(ReaderSnafu)?,
+                source.json,
+            )
         } else {
-            serde_json::to_string_pretty(&reader.model_groups().await.context(ReaderSnafu)?)
+            let groups = reader.model_groups().await.context(ReaderSnafu)?;
+            print_groups(&reader.snapshot().snapshot_id, &groups, source.json)
         }
     } else {
         let reader = reader(registry_root, source.snapshot.as_deref()).await?;
         if let Some(id) = group_id {
-            serde_json::to_string_pretty(
-                &artim_reader::group_plan(&reader, id)
-                    .await
-                    .context(ReaderSnafu)?,
-            )
+            let plan = artim_reader::group_plan(&reader, id)
+                .await
+                .context(ReaderSnafu)?;
+            print_json(&plan, source.json)
         } else {
-            serde_json::to_string_pretty(
-                &artim_reader::list_model_groups(&reader)
-                    .await
-                    .context(ReaderSnafu)?,
-            )
+            let groups = artim_reader::list_model_groups(&reader)
+                .await
+                .context(ReaderSnafu)?;
+            print_groups(&reader.snapshot().snapshot_id, &groups, source.json)
         }
     }
-    .context(DocumentSnafu)?;
-    println!("{output}");
-    Ok(())
 }
 
-#[cfg(feature = "sql")]
-fn print_sql_result(value: &serde_json::Value) -> Result<(), Error> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).context(DocumentSnafu)?
-    );
-    Ok(())
+fn print_groups(
+    snapshot_id: &str,
+    groups: &[artim_reader::ListedGroup],
+    json: bool,
+) -> Result<(), Error> {
+    if json {
+        print_json(
+            &GroupListing {
+                snapshot_id,
+                groups,
+            },
+            true,
+        )
+    } else {
+        print_json(&groups, false)
+    }
+}
+
+fn print_json(value: &impl Serialize, compact: bool) -> Result<(), Error> {
+    let output = if compact {
+        serde_json::to_string(value)
+    } else {
+        serde_json::to_string_pretty(value)
+    }
+    .context(DocumentSnafu)?;
+    writeln!(std::io::stdout().lock(), "{output}").context(StdoutSnafu { output: "JSON" })
 }
 
 async fn open_remote_reader(

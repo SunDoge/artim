@@ -1,9 +1,13 @@
 use crate::{
-    ArtimResult, Error, Result, SnapshotSnafu, WriteSnafu, api, close, handle, init_handle, input,
-    runtime, success, text,
+    ArtimResult, Error, WriteSnafu, api, close, handle, init_handle, input, runtime, success, text,
 };
-use artim_core::{LocalStore, ModelRecord, Snapshot, model_group::ModelGroup, registry::read_head};
-use artim_writer::{GitLfsPublisher, RegistryWriter};
+#[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
+use crate::{Result, SnapshotSnafu};
+#[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
+use artim_core::{LocalStore, Snapshot, registry::read_head};
+use artim_core::{ModelRecord, model_group::ModelGroup};
+use artim_writer::RegistryWriter;
+#[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use std::{
@@ -14,6 +18,7 @@ use tokio::runtime::Runtime;
 
 pub struct Writer {
     runtime: Runtime,
+    #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
     root: PathBuf,
     writer: RegistryWriter,
 }
@@ -35,6 +40,7 @@ pub unsafe extern "C" fn artim_writer_open(
         unsafe {
             out_handle.write(Box::into_raw(Box::new(Writer {
                 runtime,
+                #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
                 root,
                 writer,
             })))
@@ -116,16 +122,10 @@ pub unsafe extern "C" fn artim_writer_publish(writer: *const Writer) -> ArtimRes
     })
 }
 
+#[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
 #[derive(Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
 enum Target {
-    GitLfs {
-        remote: String,
-        checkout: String,
-        branch: Option<String>,
-        prefix: Option<String>,
-        expected_parent: Option<String>,
-    },
     #[cfg(feature = "huggingface")]
     Huggingface {
         repository: String,
@@ -146,6 +146,7 @@ enum Target {
     S3 { url: String },
 }
 
+#[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
 #[derive(Serialize)]
 struct Receipt {
     backend: &'static str,
@@ -165,45 +166,51 @@ pub unsafe extern "C" fn artim_writer_publish_to(
         let expected = unsafe { text(snapshot_id, "snapshot_id") }?;
         let config = unsafe { text(target_json, "target") }?;
         let raw: serde_json::Value = input(config, "target")?;
-        match raw.get("backend").and_then(serde_json::Value::as_str) {
-            Some("huggingface") if !cfg!(feature = "huggingface") => {
-                return Err(Error::Unsupported {
-                    feature: "huggingface",
+        let (feature, enabled) = match raw.get("backend").and_then(serde_json::Value::as_str) {
+            Some("huggingface") => ("huggingface", cfg!(feature = "huggingface")),
+            Some("modelscope") => ("modelscope", cfg!(feature = "modelscope")),
+            Some("s3") => ("s3", cfg!(feature = "s3")),
+            value => {
+                return Err(Error::TargetBackend {
+                    backend: value.unwrap_or("").into(),
                 });
             }
-            Some("modelscope") if !cfg!(feature = "modelscope") => {
-                return Err(Error::Unsupported {
-                    feature: "modelscope",
-                });
-            }
-            Some("s3") if !cfg!(feature = "s3") => {
-                return Err(Error::Unsupported { feature: "s3" });
-            }
-            _ => {}
+        };
+        if !enabled {
+            return Err(Error::Unsupported { feature });
         }
-        let target: Target = input(config, "target")?;
-        let receipt = writer.runtime.block_on(async {
-            let (_, snapshot, _) = read_head(&LocalStore::new(&writer.root))
-                .await
-                .context(SnapshotSnafu)?;
-            if snapshot.snapshot_id != expected {
-                return Err(Error::Stale {
-                    expected: expected.into(),
-                    current: snapshot.snapshot_id,
-                });
-            }
-            let (backend, revision) = writer.publish_to(target, &snapshot).await?;
-            Ok(Receipt {
-                backend,
-                snapshot_id: snapshot.snapshot_id,
-                sequence: snapshot.sequence,
-                revision,
-            })
-        })?;
-        success(&receipt)
+        #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
+        {
+            let target: Target = input(config, "target")?;
+            let receipt = writer.runtime.block_on(async {
+                let (_, snapshot, _) = read_head(&LocalStore::new(&writer.root))
+                    .await
+                    .context(SnapshotSnafu)?;
+                if snapshot.snapshot_id != expected {
+                    return Err(Error::Stale {
+                        expected: expected.into(),
+                        current: snapshot.snapshot_id,
+                    });
+                }
+                let (backend, revision) = writer.publish_to(target, &snapshot).await?;
+                Ok(Receipt {
+                    backend,
+                    snapshot_id: snapshot.snapshot_id,
+                    sequence: snapshot.sequence,
+                    revision,
+                })
+            })?;
+            success(&receipt)
+        }
+        #[cfg(not(any(feature = "huggingface", feature = "modelscope", feature = "s3")))]
+        {
+            let _ = (writer, expected);
+            Err(Error::Unsupported { feature })
+        }
     })
 }
 
+#[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
 impl Writer {
     async fn publish_to(
         &self,
@@ -211,30 +218,6 @@ impl Writer {
         snapshot: &Snapshot,
     ) -> Result<(&'static str, Option<String>)> {
         match target {
-            Target::GitLfs {
-                remote,
-                checkout,
-                branch,
-                prefix,
-                expected_parent,
-            } => {
-                let mut publisher = GitLfsPublisher::new(
-                    &self.root,
-                    crate::nonempty(&checkout, "checkout")?,
-                    crate::nonempty(&remote, "remote")?,
-                );
-                if let Some(value) = branch {
-                    publisher = publisher.branch(value);
-                }
-                if let Some(value) = prefix {
-                    publisher = publisher.prefix(value);
-                }
-                let publication = publisher
-                    .publish(snapshot, expected_parent.as_deref())
-                    .await
-                    .map_err(|source| backend_error("Git/LFS publication failed", source))?;
-                Ok(("git_lfs", Some(publication.commit_oid)))
-            }
             #[cfg(feature = "huggingface")]
             Target::Huggingface {
                 repository,
@@ -308,6 +291,7 @@ impl Writer {
     }
 }
 
+#[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
 fn backend_error(
     operation: &'static str,
     source: impl std::error::Error + Send + Sync + 'static,

@@ -290,16 +290,23 @@ fn models_match_literal_versions_and_compare_semver_precedence() {
         );
         success(&registry, &["add", path.to_str().unwrap()]);
     }
-    success(&registry, &["publish"]);
+    let published = success(&registry, &["publish"]);
+    let snapshot = published.split_whitespace().next().unwrap();
     let versions = |flag: &str, version: &str| {
         let output = success(
             &registry,
             &["models", "--name", "demo", "--json", flag, version],
         );
-        let documents: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
+        let listing: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(listing["snapshot_id"], snapshot);
+        let documents = listing["models"].as_array().unwrap();
         let mut versions: Vec<_> = documents
             .iter()
-            .map(|row| row["version"].as_str().unwrap().to_owned())
+            .map(|row| {
+                let version = row["model"]["version"].as_str().unwrap();
+                assert_eq!(row["id"], format!("model:demo@{version}"));
+                version.to_owned()
+            })
             .collect();
         versions.sort();
         versions
@@ -372,6 +379,22 @@ fn group_manifest_pins_exact_ids_and_rejects_missing_members() {
     let plan: serde_json::Value =
         serde_json::from_str(&success(&registry, &["plan", "--group", "group:runtime"])).unwrap();
     assert_eq!(plan["snapshot_id"], groups[0]["snapshot_id"]);
+    let listing: serde_json::Value =
+        serde_json::from_str(&success(&registry, &["groups", "--json"])).unwrap();
+    assert_eq!(listing["groups"], groups);
+    assert_eq!(listing["snapshot_id"], plan["snapshot_id"]);
+    let compact_plan: serde_json::Value = serde_json::from_str(&success(
+        &registry,
+        &["plan", "--group", "group:runtime", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(compact_plan, plan);
+    let inspected: serde_json::Value =
+        serde_json::from_str(&success(&registry, &["inspect", "group:runtime", "--json"])).unwrap();
+    assert_eq!(inspected["id"], "group:runtime");
+    assert_eq!(inspected["snapshot_id"], plan["snapshot_id"]);
+    assert_eq!(inspected["kind"], "group");
+    assert_eq!(inspected["manifest"], stored);
     assert_eq!(plan["total_bytes"], 8);
     assert_eq!(plan["components"][0]["entrypoint"], "llm/model.gguf");
     assert_eq!(plan["components"][1]["entrypoint"], "vision");
@@ -413,6 +436,12 @@ fn local_cli_runs_the_complete_snapshot_workflow() {
     let snapshot = publication.split_whitespace().next().unwrap().to_owned();
     assert!(publication.contains("sequence=1"));
     assert!(success(&registry, &["status"]).contains("sequence=1"));
+    let status: serde_json::Value =
+        serde_json::from_str(&success(&registry, &["status", "--json"])).unwrap();
+    assert_eq!(
+        status,
+        serde_json::json!({"snapshot_id": snapshot, "sequence": 1})
+    );
     let summary = success(
         &registry,
         &["models", "--name", "model:one", "--version", "1.0.0"],
@@ -423,6 +452,12 @@ fn local_cli_runs_the_complete_snapshot_workflow() {
     assert!(!summary.contains("model:two"));
 
     assert!(success(&registry, &["inspect", "model:one"]).contains("model:one"));
+    let inspected: serde_json::Value =
+        serde_json::from_str(&success(&registry, &["inspect", "model:one", "--json"])).unwrap();
+    assert_eq!(inspected["id"], "model:one");
+    assert_eq!(inspected["kind"], "model");
+    assert_eq!(inspected["snapshot_id"], snapshot);
+    assert_eq!(inspected["model"]["precision"], "int8");
 
     let third_object = directory.path().join("third.json");
     write_model(&third_object, "model:three", "int8");
@@ -433,6 +468,30 @@ fn local_cli_runs_the_complete_snapshot_workflow() {
     assert!(historical.contains("model:one"));
     assert!(historical.contains("model:two"));
     assert!(!historical.contains("model:three"));
+    let historical: serde_json::Value = serde_json::from_str(&success(
+        &registry,
+        &["models", "--snapshot", &snapshot, "--json"],
+    ))
+    .unwrap();
+    assert_eq!(historical["snapshot_id"], snapshot);
+    assert_eq!(historical["models"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn skills_exports_the_embedded_document_without_loading_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join(".artim");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(config.join("config.toml"), "[invalid").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_artim"))
+        .current_dir(directory.path())
+        .arg("skills")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, include_bytes!("../skills/artim/SKILL.md"));
 }
 
 #[test]

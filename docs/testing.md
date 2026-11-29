@@ -25,13 +25,25 @@ cargo +1.95.0 check --locked --workspace --all-targets --all-features
 ## Git releases
 
 GitHub Actions runs the workspace checks and the FFI smoke test on pull requests
-and pushes to `main`. After a successful run on `main`, release-plz publishes any
-untagged workspace version as one Git tag and GitHub Release, such as `v0.1.0`.
-For subsequent changes it prepares a release PR with the shared workspace version
-and changelog. Merging the PR makes that version eligible for publication.
+and pushes to `main`. The CLI matrix uses Rust 1.95.0 and `cargo-zigbuild`
+0.24.1 with Zig 0.16.0 on macOS and 0.15.2 on Windows and Linux. Each target
+runs the executable on its own platform before archiving it with the license.
+
+| Platform | Architectures | Archive |
+| --- | --- | --- |
+| Linux (static musl) | x86-64 and ARM64 | `.tar.gz` |
+| macOS | Intel and Apple Silicon | `.tar.gz` |
+| Windows | x86-64 and ARM64 | `.zip` |
+
+Pull requests and manual workflow runs build test artifacts. For a new version on
+`main`, release-plz creates one Git tag and a draft GitHub Release. The workflow
+uploads the six archives and `SHA256SUMS`, then publishes the draft. Rerun a
+failed release job to resume attachment uploads for that commit. For subsequent
+changes, release-plz prepares a release PR with the shared workspace version and
+changelog.
 
 The Git-only configuration uses tags to find previous releases and skips Cargo
-registry publication. Install the CLI from a release tag with:
+registry publication. Install an older tag without binary assets from source:
 
 ```bash
 cargo install --locked --git https://github.com/SunDoge/artim --tag v0.1.0 artim-cli
@@ -53,9 +65,9 @@ the same rules as a user-opened PR.
 | Group plans | Pinned snapshot, named components, exact file paths, loading entrypoints, whole-group receipt |
 | Downloads | HTTP, mirror fallback, SHA-256 and BLAKE3 verification, Range resume, cache reuse |
 | Managed blobs | Streaming import and export, digest mismatch preserves HEAD, verified S3 multipart completion |
-| Storage adapters | Local bare Git/LFS, opt-in S3, Hugging Face and ModelScope |
+| Storage adapters | Opt-in S3, Hugging Face and ModelScope |
 | HF external import | Size and SHA-256 metadata, commit-pinned URIs, opt-in reads from public repositories |
-| C ABI | Python `ctypes` publishes snapshots, checks local Git/LFS receipts, and installs over HTTP with progress and Range resume |
+| C ABI | Python `ctypes` publishes local snapshots and installs over HTTP with progress and Range resume |
 
 Run the native binding smoke test on Linux with:
 
@@ -64,8 +76,7 @@ cargo build --locked -p artim-ffi --all-features
 python3 crates/artim-ffi/tests/smoke.py target/debug/libartim_ffi.so
 ```
 
-The smoke test starts a local HTTP server and uses a temporary bare Git repository.
-It exercises Git/LFS when both `git` and `git-lfs` are installed.
+The smoke test starts a local HTTP server backed by a temporary Artim registry.
 
 ## Benchmark
 

@@ -22,7 +22,6 @@ base64 = "0.22.1"
 blake3 = "1.8.7"
 dotenvy = "0.15.7"
 futures-util = "0.3.31"
-git2 = { version = "0.21.0", features = ["https", "ssh", "vendored-libgit2"] }
 gluesql-core = "=0.21.0"
 hf-hub = { version = "1.0.0", features = ["rustls-tls"] }
 hex = "0.4"

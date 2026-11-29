@@ -84,7 +84,7 @@ ArtimResult artim_writer_stage_group(const ArtimWriter *writer, const char *grou
 /* Publish locally and return the snapshot document. */
 ArtimResult artim_writer_publish(const ArtimWriter *writer);
 /* Export the current, already published local snapshot. Success returns
- * backend, snapshot_id, sequence and revision (null for S3). See README for
+ * backend, snapshot_id, sequence and revision (null for S3). See docs/sdk.md for
  * target_json fields and credentials. */
 ArtimResult artim_writer_publish_to(const ArtimWriter *writer, const char *snapshot_id,
                                     const char *target_json);

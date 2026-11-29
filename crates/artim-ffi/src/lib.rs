@@ -47,13 +47,13 @@ enum Error {
     #[cfg(feature = "writer")]
     #[snafu(display("Artim writer: {source}"))]
     Write { source: artim_writer::Error },
-    #[cfg(feature = "writer")]
+    #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
     #[snafu(display("could not read current snapshot: {source}"))]
     Snapshot { source: artim_core::registry::Error },
-    #[cfg(feature = "writer")]
+    #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
     #[snafu(display("snapshot {expected:?} is no longer current (current: {current:?})"))]
     Stale { expected: String, current: String },
-    #[cfg(feature = "writer")]
+    #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
     #[snafu(display("{operation}: {source}"))]
     Publish {
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -62,6 +62,11 @@ enum Error {
     #[cfg(any(feature = "huggingface", feature = "modelscope"))]
     #[snafu(display("set {variable} to publish to this backend"))]
     Credential { variable: &'static str },
+    #[cfg(feature = "writer")]
+    #[snafu(display(
+        "expected publication backend huggingface, modelscope, or s3, got {backend:?}"
+    ))]
+    TargetBackend { backend: String },
     #[cfg(feature = "writer")]
     #[snafu(display("enable feature {feature:?} to publish to this backend"))]
     Unsupported { feature: &'static str },
@@ -88,6 +93,8 @@ impl Error {
             Self::Read {
                 source: artim_reader::Error::InvalidMinimumVersion { .. },
             } => 1,
+            #[cfg(feature = "writer")]
+            Self::TargetBackend { .. } => 1,
             #[cfg(feature = "writer")]
             Self::Unsupported { .. } => 3,
             _ => 2,

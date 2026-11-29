@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,8 +20,6 @@ jobs:
           persist-credentials: false
       - name: Install Rust 1.95
         run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
-      - name: Check Git LFS is available
-        run: git lfs version
       - name: Check formatting
         run: cargo +1.95.0 fmt --all -- --check
       - name: Run Clippy
@@ -32,10 +31,93 @@ jobs:
       - name: Smoke test the shared library
         run: python3 crates/artim-ffi/tests/smoke.py target/release/libartim_ffi.so
 
+  prepare:
+    name: Select the CLI version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            tag="v$version"
+            tagged_commit=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}" || true)
+            # A tag on this commit may have a draft release left by an interrupted upload.
+            if [[ -z "$tagged_commit" || "$tagged_commit" == "$GITHUB_SHA" ]]; then
+              echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+  binaries:
+    name: Build CLI for ${{ matrix.target }}
+    needs: prepare
+    if: github.event_name != 'push' || needs.prepare.outputs.tag != ''
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            python: python3
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            python: python3
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            python: python3
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            python: python3
+          - runner: windows-2025
+            target: x86_64-pc-windows-gnullvm
+            python: python
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-gnullvm
+            python: python
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.95 and the target standard library
+        run: rustup toolchain install 1.95.0 --profile minimal --target ${{ matrix.target }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ runner.os == 'macOS' && '0.16.0' || '0.15.2' }}
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-zigbuild@0.24.1
+      - name: Locate the macOS SDK
+        if: runner.os == 'macOS'
+        run: |
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
+      - name: Build the CLI with Zig
+        run: cargo +1.95.0 zigbuild --locked --release -p artim-cli --all-features --target ${{ matrix.target }}
+      - name: Run the native CLI and package it
+        env:
+          ARTIM_VERSION: ${{ needs.prepare.outputs.version }}
+        run: ${{ matrix.python }} .github/scripts/package-cli.py ${{ matrix.target }} ${{ env.ARTIM_VERSION }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: artim-cli-${{ matrix.target }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+
   release:
-    name: Publish git release
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: ci
+    name: Publish git release and CLI binaries
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.prepare.outputs.tag != ''
+    needs: [ci, prepare, binaries]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -43,29 +125,82 @@ jobs:
     concurrency:
       group: release-plz-publish
       cancel-in-progress: false
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - name: Check the tested commit is current
+      - name: Check the tested commit and release
         id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
+          if tagged_commit=$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}"); then
+            if [[ "$tagged_commit" != "$GITHUB_SHA" ]]; then
+              echo "The tag belongs to another commit: $tagged_commit" >&2
+              exit 1
+            fi
+            if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
+              if [[ "$draft" == false ]]; then
+                exit 0
+              fi
+            else
+              # Resume when the tag was pushed before draft creation finished.
+              gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes --title "Artim $RELEASE_TAG"
+            fi
+          else
+            if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+              exit 0
+            fi
+            echo "create=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.current.outputs.publish == 'true'
+        with:
+          pattern: artim-cli-*
+          merge-multiple: true
+          path: dist/
+      - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        if: steps.current.outputs.create == 'true'
         with:
           command: release
         env:
           GITHUB_TOKEN: ${{ github.token }}
+      - name: Attach archives and publish the release
+        if: steps.current.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" != true ]]; then
+            echo "Expected a draft release for $RELEASE_TAG" >&2
+            exit 1
+          fi
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)
+          if [[ "$actual" != "$GITHUB_SHA" ]]; then
+            echo "The release tag does not identify the built commit: $actual" >&2
+            exit 1
+          fi
+          cd dist
+          shopt -s nullglob
+          archives=(artim-"$RELEASE_TAG"-*.tar.gz artim-"$RELEASE_TAG"-*.zip)
+          if (( ${#archives[@]} != 6 )); then
+            echo "Expected six platform archives, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          sha256sum -- "${archives[@]}" > SHA256SUMS
+          gh release upload "$RELEASE_TAG" "${archives[@]}" SHA256SUMS --clobber
+          gh release edit "$RELEASE_TAG" --draft=false
 
   release-pr:
     name: Prepare the next release
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: release
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.ci.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'skipped')
+    needs: [ci, release]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

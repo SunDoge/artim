@@ -50,6 +50,6 @@ file sizes, and digests before any artifact downloads.
 A registry-managed blob uses a relative `blobs/blake3/<digest>` URI and has a
 matching BLAKE3 digest. External blobs may reference HTTP mirrors and carry
 SHA-256 or BLAKE3. Readers verify all declared digests when installing. The
-Git/LFS adapter computes its required SHA-256 OID independently for managed
-blobs. Static HTTP and object storage can serve the same paths. Keep `HEAD`
-on a short TTL or use revalidation, and cache immutable keys long-term.
+ModelScope adapter computes the SHA-256 OID for LFS uploads. Static HTTP and
+object storage can serve the same paths. Keep `HEAD` on a short TTL or use
+revalidation, and cache immutable keys long-term.
