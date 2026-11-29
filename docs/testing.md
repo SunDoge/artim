@@ -42,12 +42,14 @@ PRs can restore caches from `main`, and caches saved by a PR are scoped to it.
 | macOS | Intel and Apple Silicon | `.tar.gz` |
 | Windows | x86-64 and ARM64 | `.zip` |
 
-Pull requests and manual workflow runs build test artifacts. For a new version on
-`main`, release-plz creates one Git tag and a draft GitHub Release. The workflow
-uploads the six archives and `SHA256SUMS`, then publishes the draft. Rerun a
-failed release job to resume attachment uploads for that commit. For subsequent
-changes, release-plz prepares a release PR with the shared workspace version and
-changelog.
+Pull requests run the workspace checks and FFI smoke test. The six-platform
+matrix runs for an unpublished version on `main` or in a manual workflow run.
+Manual runs produce test artifacts. For a new version on `main`, release-plz
+creates a Git tag and drafts the GitHub Release. The workflow verifies the tag
+is in `main` history and points to the source tree used for the binaries before
+uploading the archives and `SHA256SUMS` and publishing the draft. If a release
+stops after tagging, a subsequent `main` run can finish it from that tag.
+Release-plz prepares release PRs with the shared workspace version and changelog.
 
 The Git-only configuration uses tags to find previous releases and skips Cargo
 registry publication. Install an older tag without binary assets from source:

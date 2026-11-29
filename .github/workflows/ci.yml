@@ -41,28 +41,37 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
+      source: ${{ steps.version.outputs.source }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          source=$GITHUB_SHA
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
             tag="v$version"
-            tagged_commit=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}" || true)
-            # A tag on this commit may have a draft release left by an interrupted upload.
-            if [[ -z "$tagged_commit" || "$tagged_commit" == "$GITHUB_SHA" ]]; then
+            if tagged_commit=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}"); then
+              if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)" != false ]]; then
+                git merge-base --is-ancestor "$tagged_commit" "$GITHUB_SHA"
+                source=$tagged_commit
+                echo "tag=$tag" >> "$GITHUB_OUTPUT"
+              fi
+            else
               echo "tag=$tag" >> "$GITHUB_OUTPUT"
             fi
           fi
+          echo "source=$source" >> "$GITHUB_OUTPUT"
 
   binaries:
     name: Build CLI for ${{ matrix.target }}
     needs: prepare
-    if: github.event_name != 'push' || needs.prepare.outputs.tag != ''
+    if: github.event_name == 'workflow_dispatch' || needs.prepare.outputs.tag != ''
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -93,6 +102,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.source }}
           persist-credentials: false
       - name: Locate the macOS SDK
         id: macos-sdk
@@ -142,6 +152,7 @@ jobs:
       cancel-in-progress: false
     env:
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      BUILD_COMMIT: ${{ needs.prepare.outputs.source }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -154,8 +165,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if tagged_commit=$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}"); then
-            if [[ "$tagged_commit" != "$GITHUB_SHA" ]]; then
-              echo "The tag belongs to another commit: $tagged_commit" >&2
+            if [[ "$tagged_commit" != "$BUILD_COMMIT" ]]; then
+              echo "The tag changed after selecting the build commit: $tagged_commit" >&2
               exit 1
             fi
             if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
@@ -194,9 +205,10 @@ jobs:
             echo "Expected a draft release for $RELEASE_TAG" >&2
             exit 1
           fi
-          actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)
-          if [[ "$actual" != "$GITHUB_SHA" ]]; then
-            echo "The release tag does not identify the built commit: $actual" >&2
+          read -r tagged_commit tagged_tree < <(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq '[.sha, .commit.tree.sha] | @tsv')
+          build_tree=$(git rev-parse "$BUILD_COMMIT^{tree}")
+          if ! git merge-base --is-ancestor "$tagged_commit" "$GITHUB_SHA" || [[ "$tagged_tree" != "$build_tree" ]]; then
+            echo "The release tag is not on main history with the built source tree: $tagged_commit" >&2
             exit 1
           fi
           cd dist
