@@ -29,6 +29,13 @@ and pushes to `main`. The CLI matrix uses Rust 1.95.0 and `cargo-zigbuild`
 0.24.1 with Zig 0.16.0 on macOS and 0.15.2 on Windows and Linux. Each target
 runs the executable on its own platform before archiving it with the license.
 
+`setup-rust-toolchain` caches Cargo dependencies and compiled dependency
+artifacts for both the workspace checks and the CLI matrix. Matrix entries have
+separate caches by runner, Rust target, Zig and `cargo-zigbuild` version, and
+macOS SDK version where applicable. `setup-zig` also caches Zig's build data.
+Run the workflow manually on `main` to warm all six targets before a release.
+PRs can restore caches from `main`, and caches saved by a PR are scoped to it.
+
 | Platform | Architectures | Archive |
 | --- | --- | --- |
 | Linux (static musl) | x86-64 and ARM64 | `.tar.gz` |
