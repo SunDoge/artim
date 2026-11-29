@@ -47,8 +47,9 @@ matrix runs for an unpublished version on `main` or in a manual workflow run.
 Manual runs produce test artifacts. For a new version on `main`, release-plz
 creates a Git tag and drafts the GitHub Release. The workflow verifies the tag
 is in `main` history and points to the source tree used for the binaries before
-uploading the archives and `SHA256SUMS` and publishing the draft. If a release
-stops after tagging, a subsequent `main` run can finish it from that tag.
+uploading the archives and `SHA256SUMS` and publishing the draft. Rerun the
+failed publish job to reuse its uploaded archives. If a release stops after
+tagging, a subsequent `main` run can also finish it from that tag.
 Release-plz prepares release PRs with the shared workspace version and changelog.
 
 The Git-only configuration uses tags to find previous releases and skips Cargo
