@@ -1,4 +1,5 @@
 /target
+/experiments/
 .env
 .env.*
 !.env.example

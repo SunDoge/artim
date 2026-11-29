@@ -101,19 +101,6 @@ cargo test -p artim-huggingface \
 It checks Anima's three runtime LFS references at a pinned revision and compares the tokenizer
 digest across two MiniLM revisions.
 
-Run the bundle inference test separately with a Python environment containing `numpy`,
-`onnxruntime`, `safetensors`, `torch`, and `transformers`:
-
-```bash
-cargo build --release -p artim-cli
-python experiments/hf_bundle_inference.py --proxy http://127.0.0.1:7890
-```
-
-The test downloads about 92 MB from pinned public Hugging Face revisions. It imports and publishes
-a local registry, selects each bundle through `pull --sql`, and runs CPU inference with ONNX
-Runtime and Transformers. It also checks that removing the ONNX external data file or an indexed
-Safetensors shard prevents loading. `--proxy` is optional.
-
 ## Real ModelScope test
 
 The test writes two commits and is also ignored unless explicitly selected:
