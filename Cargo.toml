@@ -1,0 +1,44 @@
+[workspace]
+members = [
+    "crates/artim-core",
+    "crates/artim-ffi",
+    "crates/artim-cli",
+    "crates/artim-huggingface",
+    "crates/artim-reader",
+    "crates/artim-modelscope",
+    "crates/artim-writer",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.95"
+
+[workspace.dependencies]
+async-trait = "0.1.92"
+base64 = "0.22.1"
+blake3 = "1.8.7"
+dotenvy = "0.15.7"
+futures-util = "0.3.31"
+git2 = { version = "0.21.0", features = ["https", "ssh", "vendored-libgit2"] }
+gluesql-core = "=0.21.0"
+hf-hub = { version = "1.0.0", features = ["rustls-tls"] }
+hex = "0.4"
+jsonschema = { version = "0.63.1", default-features = false }
+object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+schemars = "1.2.3"
+semver = "1.0.28"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+snafu = "0.8"
+tempfile = "3.15"
+tokio = { version = "1.43", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "1.2"
+usage-config = { version = "=7.3.0", features = ["toml"] }
+usage-rs = { version = "7.3.0", features = ["config"] }
+uuid = { version = "1.12", features = ["v4"] }

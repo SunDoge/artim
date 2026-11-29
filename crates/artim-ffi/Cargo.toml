@@ -1,0 +1,28 @@
+[package]
+name = "artim-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = []
+writer = ["dep:artim-writer"]
+sql = ["artim-reader/sql"]
+huggingface = ["writer", "dep:artim-huggingface"]
+modelscope = ["writer", "dep:artim-modelscope"]
+s3 = ["writer", "artim-core/s3"]
+
+[dependencies]
+artim-core = { path = "../artim-core" }
+artim-reader = { path = "../artim-reader" }
+artim-writer = { path = "../artim-writer", optional = true }
+artim-huggingface = { path = "../artim-huggingface", optional = true }
+artim-modelscope = { path = "../artim-modelscope", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tokio.workspace = true

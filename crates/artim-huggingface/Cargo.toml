@@ -1,0 +1,22 @@
+[package]
+name = "artim-huggingface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+futures-util.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+hf-hub.workspace = true
+artim-core = { path = "../artim-core" }
+artim-writer = { path = "../artim-writer" }
+reqwest.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+dotenvy.workspace = true
+tempfile.workspace = true

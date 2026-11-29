@@ -1,0 +1,34 @@
+[package]
+name = "artim-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "artim"
+path = "src/main.rs"
+
+[features]
+default = ["sql"]
+sql = ["artim-reader/sql"]
+s3 = ["artim-core/s3"]
+
+[dependencies]
+dotenvy.workspace = true
+artim-core = { path = "../artim-core" }
+artim-writer = { path = "../artim-writer" }
+artim-huggingface = { path = "../artim-huggingface" }
+artim-modelscope = { path = "../artim-modelscope" }
+artim-reader = { path = "../artim-reader" }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+toml.workspace = true
+usage-config.workspace = true
+usage-rs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

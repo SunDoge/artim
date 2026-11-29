@@ -1,0 +1,167 @@
+use crate::{
+    Algorithm, Digest, FileDownloadContext, IoSnafu, Result, Sha256, installation::missing_as_none,
+    reject_symlink_if_present, set_executable, verify_download_digests,
+};
+use sha2::Digest as _;
+use snafu::ResultExt;
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub(crate) fn digest_id(digest: &Digest) -> String {
+    let algorithm = match digest.algorithm() {
+        Algorithm::Sha256 => "sha256",
+        Algorithm::Blake3 => "blake3",
+    };
+    format!("{algorithm}:{digest}")
+}
+
+pub(crate) struct BlobCache {
+    root: PathBuf,
+}
+
+impl BlobCache {
+    pub(crate) fn new(cache_dir: &Path) -> Self {
+        Self {
+            root: cache_dir.join("download-blobs"),
+        }
+    }
+
+    fn path(&self, digest: &Digest) -> PathBuf {
+        let algorithm = match digest.algorithm() {
+            Algorithm::Sha256 => "sha256",
+            Algorithm::Blake3 => "blake3",
+        };
+        self.root.join(algorithm).join(digest.to_string())
+    }
+
+    pub(crate) async fn restore(
+        &self,
+        context: &FileDownloadContext<'_>,
+    ) -> Result<Option<String>> {
+        for digest in context.digests {
+            let path = self.path(digest);
+            if self.restore_from(&path, context).await? {
+                return Ok(Some(format!("cache:{}", digest_id(digest))));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn restore_from(&self, path: &Path, context: &FileDownloadContext<'_>) -> Result<bool> {
+        let Some(meta) =
+            missing_as_none(tokio::fs::symlink_metadata(path).await).context(IoSnafu {
+                operation: "checking cached blob",
+                path,
+            })?
+        else {
+            return Ok(false);
+        };
+        if !meta.is_file() || meta.len() != context.expected_size {
+            return Ok(false);
+        }
+        let mut input = tokio::fs::File::open(path).await.context(IoSnafu {
+            operation: "opening cached blob",
+            path,
+        })?;
+        let target = context.target;
+        let (mut output, temporary) = temporary_file(target)?;
+        let mut sha256 = Sha256::new();
+        let mut blake3 = blake3::Hasher::new();
+        let mut size = 0_u64;
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        loop {
+            let read = input.read(&mut buffer).await.context(IoSnafu {
+                operation: "reading cached blob",
+                path,
+            })?;
+            if read == 0 {
+                break;
+            }
+            size += read as u64;
+            if size > context.expected_size {
+                return Ok(false);
+            }
+            let bytes = &buffer[..read];
+            sha256.update(bytes);
+            blake3.update(bytes);
+            output.write_all(bytes).await.context(IoSnafu {
+                operation: "copying cached blob",
+                path: target,
+            })?;
+        }
+        if size != context.expected_size
+            || verify_download_digests(context.digests, &sha256, &blake3).is_err()
+        {
+            return Ok(false);
+        }
+        set_executable(&output, &temporary, context.executable).await?;
+        commit(output, temporary, target).await?;
+        Ok(true)
+    }
+
+    /// Populate the cache from the file that just passed download verification.
+    pub(crate) async fn remember(&self, context: &FileDownloadContext<'_>) -> Result<()> {
+        let Some(digest) = context
+            .digests
+            .iter()
+            .min_by_key(|digest| digest.algorithm())
+        else {
+            return Ok(());
+        };
+        let path = self.path(digest);
+        let parent = path.parent().unwrap_or(&self.root);
+        reject_symlink_if_present(&self.root).await?;
+        reject_symlink_if_present(parent).await?;
+        tokio::fs::create_dir_all(parent).await.context(IoSnafu {
+            operation: "creating blob cache directory",
+            path: parent,
+        })?;
+        let (mut output, temporary) = temporary_file(&path)?;
+        let mut source = tokio::fs::File::open(context.target)
+            .await
+            .context(IoSnafu {
+                operation: "opening verified blob for caching",
+                path: context.target,
+            })?;
+        let size = tokio::io::copy(&mut source, &mut output)
+            .await
+            .context(IoSnafu {
+                operation: "populating blob cache",
+                path: &path,
+            })?;
+        if size == context.expected_size {
+            commit(output, temporary, &path).await?;
+        }
+        Ok(())
+    }
+}
+
+fn temporary_file(target: &Path) -> Result<(tokio::fs::File, tempfile::TempPath)> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let (file, temporary) = tempfile::NamedTempFile::new_in(parent)
+        .context(IoSnafu {
+            operation: "creating temporary blob copy",
+            path: parent,
+        })?
+        .into_parts();
+    Ok((tokio::fs::File::from_std(file), temporary))
+}
+
+async fn commit(
+    output: tokio::fs::File,
+    temporary: tempfile::TempPath,
+    target: &Path,
+) -> Result<()> {
+    output.sync_all().await.context(IoSnafu {
+        operation: "syncing blob copy",
+        path: target,
+    })?;
+    drop(output);
+    temporary
+        .persist(target)
+        .map_err(|error| error.error)
+        .context(IoSnafu {
+            operation: "installing blob copy",
+            path: target,
+        })
+}

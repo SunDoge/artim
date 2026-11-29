@@ -1,0 +1,8 @@
+/target
+.env
+.env.*
+!.env.example
+*.tmp
+.objectgraph-cache/
+.artim-git-cache/
+.artim-hf-cache/

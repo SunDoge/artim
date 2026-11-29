@@ -1,0 +1,55 @@
+# Registry storage format
+
+The registry stores model metadata and file references as JSON and JSONL.
+`HEAD` is the only mutable published key. `staging/` is private to the writer.
+
+```text
+HEAD
+snapshots/blake3/<digest>.json
+catalogs/models/blake3/<digest>.jsonl
+catalogs/model-files/blake3/<digest>.jsonl
+catalogs/groups/blake3/<digest>.jsonl
+blobs/blake3/<digest>
+```
+
+## Snapshots and publication
+
+`HEAD` is a JSON document containing a format version, snapshot ID, sequence,
+and the exact digest and size of the snapshot document. Each snapshot references
+its parent, its three catalogs, and managed blobs. Immutable references use tagged
+`blake3:<hex>` digests. Digests cover the exact stored bytes.
+
+A single writer stages model records and groups, materializes the next catalogs,
+writes and verifies referenced files, then replaces `HEAD`. Readers open one
+snapshot at a time. An older snapshot ID resolves through the verified parent chain.
+Registries using the earlier binary format can be rebuilt from their source manifests.
+
+## Catalogs
+
+Each row is one UTF-8 JSON value terminated by LF.
+
+- `models` contains model metadata, including project-defined JSON fields.
+  `_refnix_id` identifies the record, `_refnix_release_seq` orders published
+  models, and `_refnix_size` gives the sum of installed file bytes.
+  An optional `_refnix_schema` carries the exact JSON Schema text.
+- `model_files` has one row per installed model path. A row carries
+  `model_id`, `path`, optional `role`, `digest`, `size`, `uri`, and a
+  complete `blob` reference with tagged digests and all mirror URIs.
+- `groups` carries group IDs and immutable installation manifests. A manifest
+  records the mode, runtime, and ordered named members. Each member refers to
+  an exact model ID and can declare an entrypoint relative to its own directory.
+  Publication validates references and entrypoints. Use a new group ID for a
+  different combination.
+
+SQL loads only the two model catalogs used by the statement. Planning loads
+the selected snapshot's metadata and produces exact component paths, entrypoints,
+file sizes, and digests before any artifact downloads.
+
+## Blobs and distribution
+
+A registry-managed blob uses a relative `blobs/blake3/<digest>` URI and has a
+matching BLAKE3 digest. External blobs may reference HTTP mirrors and carry
+SHA-256 or BLAKE3. Readers verify all declared digests when installing. The
+Git/LFS adapter computes its required SHA-256 OID independently for managed
+blobs. Static HTTP and object storage can serve the same paths. Keep `HEAD`
+on a short TTL or use revalidation, and cache immutable keys long-term.

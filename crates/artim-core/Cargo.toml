@@ -1,0 +1,25 @@
+[package]
+name = "artim-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+s3 = ["dep:object_store", "dep:futures-util", "dep:tokio-util"]
+
+[dependencies]
+futures-util = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+tempfile.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+blake3.workspace = true
+hex.workspace = true
+object_store = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+uuid.workspace = true

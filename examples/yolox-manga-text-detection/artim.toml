@@ -1,0 +1,29 @@
+schema = 1
+
+[[models]]
+source = "ms://SunDoge/yolox-manga-text-detection@9c0d07317dc14614ec883a35e47914a91df8f112"
+object_id = "model:e58710a0-8f6d-4a4c-8549-4881cd0fe6c6"
+schema = "model.schema.json"
+variant = "nano"
+input_width = 960
+input_height = 960
+exposes_nms_threshold = true
+framework = "onnx"
+format = "onnx"
+description = "YOLOX Nano 960 variant for manga text detection."
+files = ["yolox-nano-960.onnx"]
+managed = true
+
+[[models]]
+source = "ms://SunDoge/yolox-manga-text-detection@9c0d07317dc14614ec883a35e47914a91df8f112"
+object_id = "model:c953fa74-23ca-4247-ad46-993190e4ef9c"
+schema = "model.schema.json"
+variant = "tiny"
+input_width = 960
+input_height = 960
+exposes_nms_threshold = false
+framework = "onnx"
+format = "onnx"
+description = "YOLOX Tiny 960 variant for manga text detection."
+files = ["yolox-tiny-960.onnx"]
+managed = true

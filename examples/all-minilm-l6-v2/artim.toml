@@ -1,0 +1,41 @@
+schema = 1
+
+[[models]]
+source = "hf://sentence-transformers/all-MiniLM-L6-v2@1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+source_checkpoint_id = "sentence-transformers/all-MiniLM-L6-v2@1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+object_id = "model:43e797c5-e586-49bb-a3bf-829e5d609655"
+format = "safetensors"
+precision = "fp32"
+framework = "sentence-transformers"
+files = [
+  "model.safetensors", "config.json", "tokenizer.json", "tokenizer_config.json",
+  "vocab.txt", "special_tokens_map.json", "modules.json", "1_Pooling/config.json",
+  "config_sentence_transformers.json", "sentence_bert_config.json",
+]
+
+[[models]]
+source = "hf://sentence-transformers/all-MiniLM-L6-v2@1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+source_checkpoint_id = "sentence-transformers/all-MiniLM-L6-v2@1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+object_id = "model:370bce3c-b911-40ae-abfd-65be3c6b9826"
+format = "onnx"
+precision = "fp32"
+framework = "onnxruntime"
+files = [
+  "onnx/model.onnx", "config.json", "tokenizer.json", "tokenizer_config.json",
+  "vocab.txt", "special_tokens_map.json", "modules.json", "1_Pooling/config.json",
+  "config_sentence_transformers.json", "sentence_bert_config.json",
+]
+
+[[models]]
+source = "hf://sentence-transformers/all-MiniLM-L6-v2@1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+source_checkpoint_id = "sentence-transformers/all-MiniLM-L6-v2@1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+object_id = "model:b1a35ce3-a0f7-4b39-aaa9-4d46940c8699"
+format = "onnx"
+precision = "int8"
+framework = "onnxruntime"
+cpu_feature = "avx512-vnni"
+files = [
+  "onnx/model_qint8_avx512_vnni.onnx", "config.json", "tokenizer.json", "tokenizer_config.json",
+  "vocab.txt", "special_tokens_map.json", "modules.json", "1_Pooling/config.json",
+  "config_sentence_transformers.json", "sentence_bert_config.json",
+]

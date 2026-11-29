@@ -1,0 +1,409 @@
+use crate::{
+    Algorithm, ArtifactFile, Digest, LocalStore, Model, ModelRecord, ReadStore, blake3,
+    model_group::ModelGroup,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use snafu::{OptionExt, ResultExt, Snafu};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use tokio::sync::OnceCell;
+
+const FORMAT: u32 = 1;
+#[doc(hidden)]
+pub const HEAD: &str = "HEAD";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FileRef {
+    pub digest: Digest,
+    pub size: u64,
+}
+
+impl FileRef {
+    pub fn new(bytes: &[u8]) -> Self {
+        Self {
+            digest: blake3(bytes),
+            size: bytes.len() as u64,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub snapshot_id: String,
+    pub sequence: u64,
+    pub parent: Option<FileRef>,
+    pub model_catalog: FileRef,
+    pub model_files_catalog: FileRef,
+    pub groups: FileRef,
+    pub managed_blobs: Vec<FileRef>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Head {
+    format: u32,
+    pub snapshot_id: String,
+    pub sequence: u64,
+    pub snapshot: FileRef,
+}
+
+impl Head {
+    #[doc(hidden)]
+    pub fn new(snapshot: &Snapshot, reference: FileRef) -> Self {
+        Self {
+            format: FORMAT,
+            snapshot_id: snapshot.snapshot_id.clone(),
+            sequence: snapshot.sequence,
+            snapshot: reference,
+        }
+    }
+}
+
+#[derive(Debug, Snafu)]
+pub enum Error {
+    #[snafu(display("storage operation failed: {source}"))]
+    Store { source: crate::store::Error },
+    #[snafu(display("invalid registry JSON in {key}: {source}"))]
+    Json {
+        source: serde_json::Error,
+        key: String,
+    },
+    #[snafu(display(
+        "invalid registry HEAD; rebuild repositories that use the old binary format: {source}"
+    ))]
+    HeadFormat { source: serde_json::Error },
+    #[snafu(display("unsupported registry format {format}"))]
+    UnsupportedFormat { format: u32 },
+    #[snafu(display("no snapshot has been published"))]
+    NoSnapshot,
+    #[snafu(display("snapshot {id:?} is outside the published history"))]
+    SnapshotNotFound { id: String },
+    #[snafu(display("inconsistent snapshot history at {id:?}"))]
+    History { id: String },
+    #[snafu(display("stored bytes do not match the digest and size for {key}"))]
+    DigestMismatch { key: String },
+    #[snafu(display("registry file {key} must use a BLAKE3 digest"))]
+    DigestAlgorithm { key: String },
+    #[snafu(display("{source}"))]
+    GroupManifest { source: crate::model_group::Error },
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GroupRecord {
+    pub id: String,
+    pub manifest: ModelGroup,
+}
+
+#[derive(Serialize, Deserialize)]
+#[doc(hidden)]
+pub struct ModelRow {
+    #[serde(rename = "_refnix_id")]
+    pub id: String,
+    #[serde(rename = "_refnix_release_seq")]
+    pub sequence: usize,
+    #[serde(rename = "_refnix_size")]
+    pub size: u64,
+    #[serde(
+        rename = "_refnix_schema",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub schema: Option<String>,
+    #[serde(flatten)]
+    pub model: Model,
+}
+
+#[derive(Serialize, Deserialize)]
+#[doc(hidden)]
+pub struct FileRow {
+    pub model_id: String,
+    pub digest: String,
+    pub size: u64,
+    pub uri: String,
+    #[serde(flatten)]
+    pub file: ArtifactFile,
+}
+
+#[derive(Clone, Copy)]
+pub enum CatalogTable {
+    Models,
+    ModelFiles,
+    Groups,
+}
+
+impl CatalogTable {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Models => "models",
+            Self::ModelFiles => "model-files",
+            Self::Groups => "groups",
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn reference(self, snapshot: &Snapshot) -> &FileRef {
+        match self {
+            Self::Models => &snapshot.model_catalog,
+            Self::ModelFiles => &snapshot.model_files_catalog,
+            Self::Groups => &snapshot.groups,
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn catalog_key(table: CatalogTable, reference: &FileRef) -> String {
+    format!(
+        "catalogs/{}/{}.jsonl",
+        table.name(),
+        reference.digest.path()
+    )
+}
+
+#[doc(hidden)]
+pub fn snapshot_key(reference: &FileRef) -> String {
+    format!("snapshots/{}.json", reference.digest.path())
+}
+
+#[doc(hidden)]
+pub fn blob_key(digest: &Digest) -> String {
+    format!("blobs/{}", digest.path())
+}
+
+pub async fn read_head(store: &dyn ReadStore) -> Result<(Head, Snapshot, Vec<u8>)> {
+    if !store.exists(HEAD).await.context(StoreSnafu)? {
+        return NoSnapshotSnafu.fail();
+    }
+    let bytes = store.get(HEAD).await.context(StoreSnafu)?;
+    let head: Head = serde_json::from_slice(&bytes).context(HeadFormatSnafu)?;
+    if head.format != FORMAT {
+        return UnsupportedFormatSnafu {
+            format: head.format,
+        }
+        .fail();
+    }
+    let snapshot = load_snapshot(store, &head.snapshot, head.sequence).await?;
+    if snapshot.snapshot_id != head.snapshot_id {
+        return HistorySnafu {
+            id: &head.snapshot_id,
+        }
+        .fail();
+    }
+    Ok((head, snapshot, bytes))
+}
+
+#[doc(hidden)]
+pub async fn load_snapshot(
+    store: &dyn ReadStore,
+    reference: &FileRef,
+    sequence: u64,
+) -> Result<Snapshot> {
+    let key = snapshot_key(reference);
+    let bytes = load_verified(store, &key, reference).await?;
+    let snapshot: Snapshot = decode(&key, &bytes)?;
+    if sequence == 0
+        || snapshot.sequence != sequence
+        || snapshot.snapshot_id.is_empty()
+        || snapshot.parent.is_some() != (sequence > 1)
+    {
+        return HistorySnafu {
+            id: snapshot.snapshot_id,
+        }
+        .fail();
+    }
+    Ok(snapshot)
+}
+
+async fn resolve_snapshot(store: &dyn ReadStore, id: Option<&str>) -> Result<Snapshot> {
+    let (_, mut snapshot, _) = read_head(store).await?;
+    if let Some(id) = id {
+        while snapshot.snapshot_id != id {
+            let parent = snapshot
+                .parent
+                .as_ref()
+                .context(SnapshotNotFoundSnafu { id })?;
+            snapshot = load_snapshot(store, parent, snapshot.sequence - 1).await?;
+        }
+    }
+    Ok(snapshot)
+}
+
+#[doc(hidden)]
+pub async fn load_verified(
+    store: &dyn ReadStore,
+    key: &str,
+    reference: &FileRef,
+) -> Result<Vec<u8>> {
+    if reference.digest.algorithm() != Algorithm::Blake3 {
+        return DigestAlgorithmSnafu { key }.fail();
+    }
+    let bytes = store.get(key).await.context(StoreSnafu)?;
+    if bytes.len() as u64 != reference.size || !reference.digest.matches(&bytes) {
+        return DigestMismatchSnafu { key }.fail();
+    }
+    Ok(bytes)
+}
+
+pub struct CatalogReader<'a> {
+    store: &'a dyn ReadStore,
+    snapshot: std::borrow::Cow<'a, Snapshot>,
+}
+
+impl<'a> CatalogReader<'a> {
+    pub async fn open(store: &'a dyn ReadStore, snapshot_id: Option<&str>) -> Result<Self> {
+        Ok(Self {
+            store,
+            snapshot: std::borrow::Cow::Owned(resolve_snapshot(store, snapshot_id).await?),
+        })
+    }
+
+    pub async fn load(&self, table: CatalogTable) -> Result<Vec<u8>> {
+        let reference = table.reference(&self.snapshot);
+        load_verified(self.store, &catalog_key(table, reference), reference).await
+    }
+}
+
+pub async fn read_model_catalog(
+    store: &dyn ReadStore,
+    snapshot_id: Option<&str>,
+) -> Result<Vec<u8>> {
+    CatalogReader::open(store, snapshot_id)
+        .await?
+        .load(CatalogTable::Models)
+        .await
+}
+
+type FileMap = HashMap<String, Vec<ArtifactFile>>;
+
+pub struct SnapshotReader {
+    store: Arc<dyn ReadStore>,
+    snapshot: Snapshot,
+    models: OnceCell<Vec<ModelRow>>,
+    files: OnceCell<FileMap>,
+    groups: OnceCell<Vec<GroupRecord>>,
+}
+
+impl SnapshotReader {
+    #[doc(hidden)]
+    pub fn from_snapshot(store: Arc<dyn ReadStore>, snapshot: Snapshot) -> Self {
+        Self {
+            store,
+            snapshot,
+            models: OnceCell::new(),
+            files: OnceCell::new(),
+            groups: OnceCell::new(),
+        }
+    }
+
+    /// Open a local registry at the latest snapshot or at a published historical snapshot.
+    pub async fn open_local(root: impl Into<PathBuf>, snapshot_id: Option<&str>) -> Result<Self> {
+        let store = Arc::new(LocalStore::new(root));
+        let snapshot = resolve_snapshot(store.as_ref(), snapshot_id).await?;
+        Ok(Self::from_snapshot(store, snapshot))
+    }
+
+    pub async fn open_store(store: Arc<dyn ReadStore>) -> Result<Self> {
+        let snapshot = resolve_snapshot(store.as_ref(), None).await?;
+        Ok(Self::from_snapshot(store, snapshot))
+    }
+
+    pub async fn open_store_at(store: Arc<dyn ReadStore>, id: &str) -> Result<Self> {
+        let snapshot = resolve_snapshot(store.as_ref(), Some(id)).await?;
+        Ok(Self::from_snapshot(store, snapshot))
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    pub fn catalogs(&self) -> CatalogReader<'_> {
+        CatalogReader {
+            store: self.store.as_ref(),
+            snapshot: std::borrow::Cow::Borrowed(&self.snapshot),
+        }
+    }
+
+    pub async fn model_catalog(&self) -> Result<Vec<u8>> {
+        self.catalogs().load(CatalogTable::Models).await
+    }
+
+    pub async fn groups(&self) -> Result<&[GroupRecord]> {
+        self.groups
+            .get_or_try_init(|| async {
+                let bytes = self.catalogs().load(CatalogTable::Groups).await?;
+                let groups = rows::<GroupRecord>("groups", &bytes)?;
+                for group in &groups {
+                    group
+                        .manifest
+                        .validate(&group.id)
+                        .context(GroupManifestSnafu)?;
+                }
+                Ok(groups)
+            })
+            .await
+            .map(Vec::as_slice)
+    }
+
+    async fn model_rows(&self) -> Result<&[ModelRow]> {
+        self.models
+            .get_or_try_init(|| async { rows("models", &self.model_catalog().await?) })
+            .await
+            .map(Vec::as_slice)
+    }
+
+    async fn files(&self) -> Result<&FileMap> {
+        self.files
+            .get_or_try_init(|| async {
+                let bytes = self.catalogs().load(CatalogTable::ModelFiles).await?;
+                let mut files = FileMap::new();
+                for row in rows::<FileRow>("model_files", &bytes)? {
+                    files.entry(row.model_id).or_default().push(row.file);
+                }
+                Ok(files)
+            })
+            .await
+    }
+
+    pub async fn get(&self, id: &str) -> Result<Option<ModelRecord>> {
+        let Some(row) = self.model_rows().await?.iter().find(|row| row.id == id) else {
+            return Ok(None);
+        };
+        Ok(Some(model_record(row, self.files().await?)))
+    }
+
+    pub async fn models(&self) -> Result<Vec<ModelRecord>> {
+        let files = self.files().await?;
+        Ok(self
+            .model_rows()
+            .await?
+            .iter()
+            .map(|row| model_record(row, files))
+            .collect())
+    }
+}
+
+fn model_record(row: &ModelRow, files: &FileMap) -> ModelRecord {
+    let mut model = row.model.clone();
+    model.files = files.get(&row.id).cloned().unwrap_or_default();
+    ModelRecord {
+        id: row.id.clone(),
+        model,
+        schema: row.schema.clone(),
+    }
+}
+
+fn decode<T: DeserializeOwned>(key: &str, bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes).context(JsonSnafu { key })
+}
+
+fn rows<T: DeserializeOwned>(table: &str, bytes: &[u8]) -> Result<Vec<T>> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    bytes
+        .strip_suffix(b"\n")
+        .unwrap_or(bytes)
+        .split(|byte| *byte == b'\n')
+        .enumerate()
+        .map(|(index, row)| decode(&format!("{table}:{}", index + 1), row))
+        .collect()
+}
