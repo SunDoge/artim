@@ -63,7 +63,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "artim-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "artim-core",
  "artim-huggingface",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "artim-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "artim-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "artim-core",
  "artim-huggingface",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "artim-huggingface"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "artim-core",
  "artim-writer",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "artim-modelscope"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "artim-core",
  "artim-writer",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "artim-reader"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "artim-core",
  "artim-writer",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "artim-writer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "artim-core",
  "async-trait",
