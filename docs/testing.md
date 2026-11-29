@@ -38,9 +38,9 @@ runs the executable on its own platform before archiving it with the license.
 Pull requests and manual workflow runs build test artifacts. For a new version on
 `main`, release-plz creates one Git tag and a draft GitHub Release. The workflow
 uploads the six archives and `SHA256SUMS`, then publishes the draft. Rerun a
-failed release job to resume attachment uploads for that commit. For subsequent
-changes, release-plz prepares a release PR with the shared workspace version and
-changelog.
+failed release job to resume attachment uploads for that commit. To prepare a
+release manually, update the shared workspace version and `Cargo.lock`, and add
+an entry to `CHANGELOG.md` in a PR. Release-plz can prepare this PR automatically.
 
 The Git-only configuration uses tags to find previous releases and skips Cargo
 registry publication. Install an older tag without binary assets from source:
@@ -49,11 +49,10 @@ registry publication. Install an older tag without binary assets from source:
 cargo install --locked --git https://github.com/SunDoge/artim --tag v0.1.0 artim-cli
 ```
 
-The release PR job uses `GITHUB_TOKEN` by default. To open PRs with that token,
-enable **Allow GitHub Actions to create and approve pull requests** in the
-repository's Actions settings. Set `RELEASE_PLZ_TOKEN` with Contents and Pull
-requests write access if the release PR should trigger CI automatically under
-the same rules as a user-opened PR.
+Set the repository Actions secret `RELEASE_PLZ_TOKEN` with Contents and Pull
+requests write access to enable automatic release PRs. With the secret unset,
+the workflow reports a notice and a manually prepared version bump still
+triggers the binary release when merged to `main`.
 
 ## Coverage matrix
 

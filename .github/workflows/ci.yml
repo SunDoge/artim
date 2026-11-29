@@ -202,20 +202,29 @@ jobs:
       needs.ci.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'skipped')
     needs: [ci, release]
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      pull-requests: write
     concurrency:
       group: release-plz-pr
       cancel-in-progress: true
     steps:
+      - name: Check for a release PR token
+        id: token
+        env:
+          RELEASE_PLZ_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+        run: |
+          if [[ -n "$RELEASE_PLZ_TOKEN" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Set RELEASE_PLZ_TOKEN to enable automatic release PRs."
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.token.outputs.configured == 'true'
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
       - name: Check the tested commit is current
         id: current
+        if: steps.token.outputs.configured == 'true'
         run: |
           if [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]; then
             echo "prepare=true" >> "$GITHUB_OUTPUT"
@@ -225,4 +234,4 @@ jobs:
         with:
           command: release-pr
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || github.token }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
