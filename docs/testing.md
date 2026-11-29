@@ -22,6 +22,27 @@ cargo build --locked --release --workspace --all-features
 cargo +1.95.0 check --locked --workspace --all-targets --all-features
 ```
 
+## Git releases
+
+GitHub Actions runs the workspace checks and the FFI smoke test on pull requests
+and pushes to `main`. After a successful run on `main`, release-plz publishes any
+untagged workspace version as one Git tag and GitHub Release, such as `v0.1.0`.
+For subsequent changes it prepares a release PR with the shared workspace version
+and changelog. Merging the PR makes that version eligible for publication.
+
+The Git-only configuration uses tags to find previous releases and skips Cargo
+registry publication. Install the CLI from a release tag with:
+
+```bash
+cargo install --locked --git https://github.com/SunDoge/artim --tag v0.1.0 artim-cli
+```
+
+The release PR job uses `GITHUB_TOKEN` by default. To open PRs with that token,
+enable **Allow GitHub Actions to create and approve pull requests** in the
+repository's Actions settings. Set `RELEASE_PLZ_TOKEN` with Contents and Pull
+requests write access if the release PR should trigger CI automatically under
+the same rules as a user-opened PR.
+
 ## Coverage matrix
 
 | Area | Automated evidence |

@@ -1,0 +1,25 @@
+[workspace]
+git_only = true
+git_tag_enable = false
+git_release_enable = false
+git_tag_name = "v{{ version }}"
+changelog_update = false
+semver_check = false
+dependencies_update = false
+
+[[package]]
+name = "artim-cli"
+git_tag_enable = true
+git_release_enable = true
+changelog_update = true
+git_release_name = "Artim v{{ version }}"
+git_release_generate_notes = true
+changelog_path = "CHANGELOG.md"
+changelog_include = [
+    "artim-core",
+    "artim-ffi",
+    "artim-huggingface",
+    "artim-modelscope",
+    "artim-reader",
+    "artim-writer",
+]
