@@ -6,8 +6,16 @@ It supports local storage, Hugging Face, ModelScope, and S3-compatible storage.
 
 ## Install
 
-Download a CLI archive for Linux, macOS, or Windows when your version has binary
-assets. Extract `artim` or `artim.exe` and add it to your `PATH`.
+Install Artim with mise. The GitHub backend selects the archive for your OS and
+architecture.
+
+```bash
+mise use -g github:SunDoge/artim@0.1.1
+mise exec -- artim --version
+```
+
+You can also download an archive for Linux, macOS, or Windows and add the
+extracted `artim` or `artim.exe` to your `PATH`.
 [GitHub Releases](https://github.com/SunDoge/artim/releases)
 
 Source installation requires Rust 1.95 or newer:
