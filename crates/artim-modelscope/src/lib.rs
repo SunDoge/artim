@@ -24,8 +24,9 @@ use reqwest::{
     Client, StatusCode,
     header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, USER_AGENT},
 };
-use serde_json::{Value, json};
-use snafu::{OptionExt, ResultExt, Snafu};
+use serde::Serialize;
+use serde_json::Value;
+use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{
     collections::HashSet,
     io,
@@ -132,24 +133,24 @@ pub async fn import_model(
         managed_registry,
     } = options;
     validate_repo_id(repository)?;
-    if !repository.split('/').all(|part| {
-        part.bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-            && part != "."
-            && part != ".."
-    }) {
-        return InvalidRepoIdSnafu {
-            repo_id: repository,
+    ensure!(
+        repository.split('/').all(|part| {
+            part.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+                && part != "."
+                && part != ".."
+        }),
+        InvalidRepoIdSnafu {
+            repo_id: repository
         }
-        .fail();
-    }
-    if files.is_empty() {
-        return ImportFileSnafu {
+    );
+    ensure!(
+        !files.is_empty(),
+        ImportFileSnafu {
             path: "",
             reason: "select at least one file",
         }
-        .fail();
-    }
+    );
     let client = build_client(token, proxy)?;
     let commit = resolve_revision(&client, DEFAULT_ENDPOINT, repository, revision).await?;
     let entries = list_entries(&client, DEFAULT_ENDPOINT, repository, &commit).await?;
@@ -170,22 +171,23 @@ pub async fn import_model(
                 })?,
             None => path.as_str(),
         };
-        if ![path.as_str(), target].iter().all(|p| {
-            !p.contains(['\\', ':']) && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
-        }) {
-            return ImportFileSnafu {
+        ensure!(
+            [path.as_str(), target].iter().all(|p| {
+                !p.contains(['\\', ':'])
+                    && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+            }),
+            ImportFileSnafu {
                 path,
                 reason: "expected a portable repository-relative path",
             }
-            .fail();
-        }
-        if !installed.insert(target.to_ascii_lowercase()) {
-            return ImportFileSnafu {
+        );
+        ensure!(
+            installed.insert(target.to_ascii_lowercase()),
+            ImportFileSnafu {
                 path,
                 reason: "duplicate installed path",
             }
-            .fail();
-        }
+        );
         let entry = entries
             .iter()
             .find(|entry| {
@@ -258,6 +260,7 @@ pub async fn import_model(
             id: object_id,
             model,
             schema: None,
+            published_at: None,
         },
         commit,
     ))
@@ -663,12 +666,42 @@ async fn list_entries(
     Ok(entries.clone())
 }
 
-async fn prepare_operation(
+#[derive(Serialize)]
+struct CommitAction<'a> {
+    action: &'static str,
+    path: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    size: u64,
+    sha256: String,
+    content: String,
+    encoding: &'static str,
+}
+
+#[derive(Serialize)]
+struct CommitRequest<'a> {
+    commit_message: &'a str,
+    actions: Vec<CommitAction<'a>>,
+}
+
+#[derive(Serialize)]
+struct LfsBatchRequest<'a> {
+    operation: &'static str,
+    objects: [LfsObject<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct LfsObject<'a> {
+    oid: &'a str,
+    size: u64,
+}
+
+async fn prepare_operation<'a>(
     client: &Client,
     endpoint: &str,
     repository_id: &str,
-    file: &PublicationFile,
-) -> Result<Value> {
+    file: &'a PublicationFile,
+) -> Result<CommitAction<'a>> {
     let path = &file.remote_path;
     let size = tokio::fs::metadata(&file.local_path)
         .await
@@ -689,15 +722,15 @@ async fn prepare_operation(
             &file.local_path,
         )
         .await?;
-        Ok(json!({
-            "action": "create",
-            "path": path,
-            "type": "lfs",
-            "size": reference.size,
-            "sha256": oid,
-            "content": "",
-            "encoding": ""
-        }))
+        Ok(CommitAction {
+            action: "create",
+            path,
+            kind: "lfs",
+            size: reference.size,
+            sha256: oid,
+            content: String::new(),
+            encoding: "",
+        })
     } else {
         let bytes = tokio::fs::read(&file.local_path).await.context(IoSnafu {
             operation: "reading small inline publication file",
@@ -707,16 +740,16 @@ async fn prepare_operation(
     }
 }
 
-fn inline_operation(path: &str, bytes: &[u8]) -> Value {
-    json!({
-        "action": "create",
-        "path": path,
-        "type": "normal",
-        "size": bytes.len(),
-        "sha256": "",
-        "content": BASE64.encode(bytes),
-        "encoding": "base64"
-    })
+fn inline_operation<'a>(path: &'a str, bytes: &[u8]) -> CommitAction<'a> {
+    CommitAction {
+        action: "create",
+        path,
+        kind: "normal",
+        size: bytes.len() as u64,
+        sha256: String::new(),
+        content: BASE64.encode(bytes),
+        encoding: "base64",
+    }
 }
 
 fn is_lfs(path: &str, size: u64) -> bool {
@@ -734,10 +767,10 @@ async fn upload_lfs(
     let url = format!("{endpoint}/api/v1/repos/models/{repository_id}/info/lfs/objects/batch");
     let response = client
         .post(url)
-        .json(&json!({
-            "operation": "upload",
-            "objects": [{"oid": oid, "size": size}]
-        }))
+        .json(&LfsBatchRequest {
+            operation: "upload",
+            objects: [LfsObject { oid, size }],
+        })
         .send()
         .await
         .context(HttpSnafu {
@@ -792,13 +825,16 @@ async fn create_commit(
     endpoint: &str,
     repository_id: &str,
     branch: &str,
-    operations: Vec<Value>,
+    operations: Vec<CommitAction<'_>>,
     message: &str,
 ) -> Result<String> {
     let url = format!("{endpoint}/api/v1/repos/models/{repository_id}/commit/{branch}");
     let response = client
         .post(url)
-        .json(&json!({"commit_message": message, "actions": operations}))
+        .json(&CommitRequest {
+            commit_message: message,
+            actions: operations,
+        })
         .send()
         .await
         .context(HttpSnafu {
@@ -817,29 +853,28 @@ async fn create_commit(
 async fn response_json(response: reqwest::Response, operation: &'static str) -> Result<Value> {
     let status = response.status();
     let bytes = response.bytes().await.context(HttpSnafu { operation })?;
-    if !status.is_success() {
-        return ApiSnafu {
+    ensure!(
+        status.is_success(),
+        ApiSnafu {
             operation,
             status,
             body: String::from_utf8_lossy(&bytes),
         }
-        .fail();
-    }
+    );
     let value: Value =
         serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse { operation })?;
-    if value
-        .get("Success")
-        .or_else(|| value.get("success"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
-        return ApiSnafu {
+    ensure!(
+        value
+            .get("Success")
+            .or_else(|| value.get("success"))
+            .and_then(Value::as_bool)
+            != Some(false),
+        ApiSnafu {
             operation,
             status,
             body: String::from_utf8_lossy(&bytes),
         }
-        .fail();
-    }
+    );
     Ok(value)
 }
 
@@ -919,9 +954,10 @@ async fn resolve_revision(
     if is_commit_id(revision) {
         return Ok(revision.to_owned());
     }
-    if revision.trim().is_empty() {
-        return MissingRevisionSnafu { revision }.fail();
-    }
+    ensure!(
+        !revision.trim().is_empty(),
+        MissingRevisionSnafu { revision }
+    );
 
     const OPERATION: &str = "resolving repository revision";
     let url = format!("{endpoint}/api/v1/models/{repository_id}/commits");
@@ -939,9 +975,7 @@ async fn resolve_revision(
     let commits = data.get("Commit").context(InvalidResponseSnafu {
         operation: OPERATION,
     })?;
-    if commits.is_null() {
-        return MissingRevisionSnafu { revision }.fail();
-    }
+    ensure!(!commits.is_null(), MissingRevisionSnafu { revision });
     let first = commits
         .as_array()
         .context(InvalidResponseSnafu {
@@ -971,9 +1005,7 @@ struct PublicationFile {
 
 fn publication_file(source_root: &Path, prefix: &str, key: &str) -> Result<PublicationFile> {
     let local_path = source_root.join(key);
-    if !local_path.is_file() {
-        return MissingHeadSnafu { path: local_path }.fail();
-    }
+    ensure!(local_path.is_file(), MissingHeadSnafu { path: local_path });
     Ok(PublicationFile {
         local_path,
         remote_path: format!("{prefix}/{}", slash_path(Path::new(key))?),
@@ -981,25 +1013,26 @@ fn publication_file(source_root: &Path, prefix: &str, key: &str) -> Result<Publi
 }
 
 fn validate_repo_id(repo_id: &str) -> Result<()> {
-    let Some((owner, name)) = repo_id.split_once('/') else {
-        return InvalidRepoIdSnafu { repo_id }.fail();
-    };
-    if owner.is_empty() || name.is_empty() || name.contains('/') {
-        return InvalidRepoIdSnafu { repo_id }.fail();
-    }
+    let (owner, name) = repo_id
+        .split_once('/')
+        .context(InvalidRepoIdSnafu { repo_id })?;
+    ensure!(
+        !owner.is_empty() && !name.is_empty() && !name.contains('/'),
+        InvalidRepoIdSnafu { repo_id }
+    );
     Ok(())
 }
 
 fn validate_prefix(prefix: &str) -> Result<()> {
     let path = Path::new(prefix);
-    if prefix.is_empty()
-        || path.is_absolute()
-        || path
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return InvalidPrefixSnafu { prefix }.fail();
-    }
+    ensure!(
+        !prefix.is_empty()
+            && !path.is_absolute()
+            && !path
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_))),
+        InvalidPrefixSnafu { prefix }
+    );
     Ok(())
 }
 
@@ -1068,15 +1101,42 @@ async fn verify_file(
         operation: "hashing published ModelScope file",
         path: Path::new(path),
     })?;
-    if &actual != expected {
-        return VerificationSnafu { path, commit }.fail();
-    }
+    ensure!(&actual == expected, VerificationSnafu { path, commit });
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn publication_requests_match_the_modelscope_wire_format() {
+        let commit = CommitRequest {
+            commit_message: "publish",
+            actions: vec![inline_operation("HEAD", b"{}")],
+        };
+        assert_eq!(
+            serde_json::to_value(commit).unwrap(),
+            json!({
+                "commit_message": "publish",
+                "actions": [{"action": "create", "path": "HEAD", "type": "normal", "size": 2,
+                    "sha256": "", "content": "e30=", "encoding": "base64"}]
+            })
+        );
+
+        let batch = LfsBatchRequest {
+            operation: "upload",
+            objects: [LfsObject {
+                oid: "digest",
+                size: 42,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(batch).unwrap(),
+            json!({"operation": "upload", "objects": [{"oid": "digest", "size": 42}]})
+        );
+    }
 
     #[tokio::test]
     async fn commits_api_resolves_named_refs_and_rejects_missing_refs() {

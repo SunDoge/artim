@@ -9,7 +9,7 @@ use artim_core::{
     store::{ByteReader, hash_reader},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use snafu::{OptionExt, ResultExt, Snafu};
+use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -123,15 +123,20 @@ impl RegistryWriter {
         Ok(blob_reference(reference))
     }
 
-    pub async fn stage_model(&self, record: ModelRecord) -> Result<String> {
+    pub async fn stage_model(&self, mut record: ModelRecord) -> Result<String> {
         validate_model(&record)?;
+        record.published_at = None;
         self.stage(Staged::Model { record }).await
     }
 
     pub async fn stage_group(&self, id: String, manifest: ModelGroup) -> Result<String> {
         manifest.validate(&id).context(GroupManifestSnafu)?;
         self.stage(Staged::Group {
-            record: GroupRecord { id, manifest },
+            record: GroupRecord {
+                id,
+                manifest,
+                published_at: None,
+            },
         })
         .await
     }
@@ -173,27 +178,35 @@ impl RegistryWriter {
             .collect();
         let mut staged = staged_paths(self.store.root()).await?;
         staged.sort();
+        let published_at = Some(jiff::Timestamp::now());
         let mut changed = false;
         for path in &staged {
             let bytes = tokio::fs::read(path).await.context(IoSnafu { path })?;
             let key = path.display().to_string();
             match decode::<Staged>(&key, &bytes)? {
-                Staged::Model { record } => {
+                Staged::Model { mut record } => {
                     match model_ids.get(&record.id) {
-                        Some(index) if models[*index] == record => continue,
+                        Some(index)
+                            if models[*index].model == record.model
+                                && models[*index].schema == record.schema =>
+                        {
+                            continue;
+                        }
                         Some(_) => return ConflictSnafu { id: record.id }.fail(),
                         None => {}
                     }
                     validate_model(&record)?;
-                    if group_ids.contains_key(&record.id) {
-                        return ConflictSnafu { id: record.id }.fail();
-                    }
+                    ensure!(
+                        !group_ids.contains_key(&record.id),
+                        ConflictSnafu { id: record.id }
+                    );
                     model_ids.insert(record.id.clone(), models.len());
+                    record.published_at = published_at;
                     models.push(record);
                 }
-                Staged::Group { record } => {
+                Staged::Group { mut record } => {
                     match group_ids.get(&record.id) {
-                        Some(index) if groups[*index] == record => continue,
+                        Some(index) if groups[*index].manifest == record.manifest => continue,
                         Some(_) => return ConflictSnafu { id: record.id }.fail(),
                         None => {}
                     }
@@ -201,10 +214,12 @@ impl RegistryWriter {
                         .manifest
                         .validate(&record.id)
                         .context(GroupManifestSnafu)?;
-                    if model_ids.contains_key(&record.id) {
-                        return ConflictSnafu { id: record.id }.fail();
-                    }
+                    ensure!(
+                        !model_ids.contains_key(&record.id),
+                        ConflictSnafu { id: record.id }
+                    );
                     group_ids.insert(record.id.clone(), groups.len());
+                    record.published_at = published_at;
                     groups.push(record);
                 }
             }
@@ -221,15 +236,14 @@ impl RegistryWriter {
                     model_id: &member.model_id,
                 })?;
                 let files = &models[*index].model.files;
-                if files.is_empty()
-                    || !member.includes_entrypoint(files.iter().map(|file| file.path.as_str()))
-                {
-                    return GroupMemberFilesSnafu {
+                ensure!(
+                    !files.is_empty()
+                        && member.includes_entrypoint(files.iter().map(|file| file.path.as_str())),
+                    GroupMemberFilesSnafu {
                         group_id: &group.id,
                         component: &member.name,
                     }
-                    .fail();
-                }
+                );
             }
         }
         let mut model_rows = Vec::new();
@@ -241,6 +255,7 @@ impl RegistryWriter {
                 id,
                 mut model,
                 schema,
+                published_at,
             } = record;
             let mut size = 0_u64;
             for file in std::mem::take(&mut model.files) {
@@ -268,16 +283,15 @@ impl RegistryWriter {
                             digest: reference.clone(),
                             size: file.blob.size,
                         };
-                        if managed
-                            .insert(uri.clone(), reference.clone())
-                            .is_some_and(|old| old != reference)
-                        {
-                            return InvalidModelSnafu {
+                        ensure!(
+                            !managed
+                                .insert(uri.clone(), reference.clone())
+                                .is_some_and(|old| old != reference),
+                            InvalidModelSnafu {
                                 id,
                                 reason: format!("inconsistent size for managed blob {uri:?}"),
                             }
-                            .fail();
-                        }
+                        );
                     }
                 }
                 let row = FileRow {
@@ -297,6 +311,7 @@ impl RegistryWriter {
                     sequence: index + 1,
                     size,
                     schema,
+                    published_at,
                     model,
                 },
             )?;
@@ -306,6 +321,7 @@ impl RegistryWriter {
         }
         let snapshot = Snapshot {
             snapshot_id: uuid::Uuid::new_v4().to_string(),
+            published_at,
             sequence: current
                 .as_ref()
                 .map_or(1, |(_, snapshot, _)| snapshot.sequence + 1),
@@ -345,12 +361,12 @@ impl RegistryWriter {
     /// Return the exact HEAD bytes and verified history keys for a remote publisher.
     pub async fn publication_files(&self, expected: &Snapshot) -> Result<(Vec<u8>, Vec<String>)> {
         let (head, snapshot, head_bytes) = read_head(&self.store).await?;
-        if &snapshot != expected {
-            return StaleSnapshotSnafu {
+        ensure!(
+            &snapshot == expected,
+            StaleSnapshotSnafu {
                 id: &expected.snapshot_id,
             }
-            .fail();
-        }
+        );
         let keys = collect_publication_files(&self.store, &head)
             .await?
             .into_keys()
@@ -361,12 +377,12 @@ impl RegistryWriter {
     /// Copy the expected current snapshot and its history to another store.
     pub async fn export_to(&self, expected: &Snapshot, target: &dyn ObjectStore) -> Result<()> {
         let (_, snapshot, _) = read_head(&self.store).await?;
-        if &snapshot != expected {
-            return StaleSnapshotSnafu {
+        ensure!(
+            &snapshot == expected,
+            StaleSnapshotSnafu {
                 id: &expected.snapshot_id,
             }
-            .fail();
-        }
+        );
         sync_store(&self.store, target).await?;
         Ok(())
     }
@@ -387,9 +403,10 @@ pub async fn sync_store(source: &dyn ReadStore, target: &dyn ObjectStore) -> Res
     let files = collect_publication_files(source, &head).await?;
     if target.exists(HEAD).await.context(StoreSnafu)? {
         let (previous, _, _) = read_head(target).await?;
-        if !files.contains_key(&snapshot_key(&previous.snapshot)) {
-            return DivergedHistorySnafu.fail();
-        }
+        ensure!(
+            files.contains_key(&snapshot_key(&previous.snapshot)),
+            DivergedHistorySnafu
+        );
     }
     for (key, reference) in files {
         if key.starts_with("blobs/") {
@@ -498,35 +515,33 @@ fn append_row(output: &mut Vec<u8>, table: &str, row: &impl Serialize) -> Result
 
 fn validate_model(record: &ModelRecord) -> Result<()> {
     let id = &record.id;
-    if id.trim().is_empty()
-        || record
-            .model
-            .metadata
-            .keys()
-            .any(|key| key.starts_with("_refnix_"))
-    {
-        return InvalidModelSnafu {
+    ensure!(
+        !id.trim().is_empty()
+            && !record
+                .model
+                .metadata
+                .keys()
+                .any(|key| key.starts_with("_refnix_")),
+        InvalidModelSnafu {
             id,
             reason: "model ID is empty or metadata uses a reserved field",
         }
-        .fail();
-    }
+    );
     let mut paths = HashSet::new();
     for file in &record.model.files {
-        if !valid_artifact_path(&file.path)
-            || !paths.insert(file.path.to_ascii_lowercase())
-            || file.blob.digests.is_empty()
-            || file.blob.uris.is_empty()
-        {
-            return InvalidModelSnafu {
+        ensure!(
+            valid_artifact_path(&file.path)
+                && paths.insert(file.path.to_ascii_lowercase())
+                && !file.blob.digests.is_empty()
+                && !file.blob.uris.is_empty(),
+            InvalidModelSnafu {
                 id,
                 reason: format!(
                     "invalid path, duplicate path, or missing digest/URI for {:?}",
                     file.path
                 ),
             }
-            .fail();
-        }
+        );
     }
     if let Some(schema) = &record.schema {
         let raw: serde_json::Value = decode("model JSON Schema", schema.as_bytes())?;

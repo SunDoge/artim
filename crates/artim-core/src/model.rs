@@ -44,6 +44,9 @@ pub struct ModelRecord {
     pub model: Model,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
+    /// The first Artim publication time, assigned by the registry writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

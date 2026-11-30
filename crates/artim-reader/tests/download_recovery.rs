@@ -570,6 +570,7 @@ async fn stage_model(registry: &RegistryWriter, version: &str, files: Vec<Artifa
             id: format!("model:recovery@{version}"),
             model,
             schema: None,
+            published_at: None,
         })
         .await
         .unwrap();

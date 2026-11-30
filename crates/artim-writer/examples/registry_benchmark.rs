@@ -23,6 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ..Default::default()
                 },
                 schema: None,
+                published_at: None,
             })
             .await?;
     }

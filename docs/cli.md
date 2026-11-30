@@ -44,7 +44,9 @@ artim sql "SELECT model_id, path, digest FROM model_files WHERE path = 'tokenize
 ```
 
 Use `--snapshot <id>` to pin a historical catalog. `_refnix_release_seq` orders
-records by publication. `version` is text in SQL. For semantic version comparisons,
+records by publication. `_refnix_published_at` is UTC RFC 3339 text with nine
+fractional digits, or `NULL` for records published before timestamps were stored.
+`version` is text in SQL. For semantic version comparisons,
 use `artim models --min-version 1.10`. The CLI enables SQL by default. Build it with
 `--no-default-features` for a version without GlueSQL. The HTTP reader SDK defaults
 to SQL off. Enable `artim-reader/sql` to use `ReaderBuilder::sql` in Rust.

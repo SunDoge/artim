@@ -11,7 +11,7 @@ use object_store::{
     aws::{AmazonS3, AmazonS3Builder},
     path::Path,
 };
-use snafu::{ResultExt, Snafu};
+use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::io;
 use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
@@ -44,17 +44,17 @@ impl S3Store {
     /// Uses standard AWS environment configuration. Endpoint overrides can use
     /// AWS_ENDPOINT_URL. Plain HTTP must be opted in through AWS_ALLOW_HTTP.
     pub fn from_env(target: &str) -> Result<Self, Error> {
-        let Some(target) = target.strip_prefix("s3://") else {
-            return InvalidTargetSnafu.fail();
-        };
+        let target = target.strip_prefix("s3://").context(InvalidTargetSnafu)?;
         let (bucket, prefix) = target.split_once('/').unwrap_or((target, ""));
-        if bucket.is_empty()
-            || !bucket.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
-            })
-        {
-            return InvalidTargetSnafu.fail();
-        }
+        ensure!(
+            !bucket.is_empty()
+                && bucket.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'.' | b'-')
+                }),
+            InvalidTargetSnafu
+        );
         Ok(Self {
             prefix: Path::parse(prefix).context(InvalidPrefixSnafu { prefix })?,
             store: AmazonS3Builder::from_env()

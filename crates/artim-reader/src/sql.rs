@@ -15,7 +15,8 @@ use gluesql_core::{
         Planner, RowIter, ScanColumns, Store, StoreMut, Transaction,
     },
 };
-use snafu::{ResultExt, Snafu};
+use serde::Serialize;
+use snafu::{OptionExt, ResultExt, Snafu, ensure};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -31,12 +32,21 @@ pub enum Error {
     Engine { source: GlueError },
     #[snafu(display("model catalog SQL task failed: {source}"))]
     Join { source: tokio::task::JoinError },
+    #[snafu(display("could not encode SQL result as JSON: {source}"))]
+    EncodeResult { source: serde_json::Error },
+}
+
+#[derive(Serialize)]
+struct SelectResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    columns: Option<Vec<String>>,
+    rows: Vec<serde_json::Value>,
 }
 
 pub(crate) fn model_id(result: &serde_json::Value) -> Result<String, Error> {
     let rows = result["rows"]
         .as_array()
-        .ok_or(Error::MissingSelectedModelId)?;
+        .context(MissingSelectedModelIdSnafu)?;
     let [row] = rows.as_slice() else {
         return ModelSelectionCountSnafu { count: rows.len() }.fail();
     };
@@ -45,10 +55,8 @@ pub(crate) fn model_id(result: &serde_json::Value) -> Result<String, Error> {
             .iter()
             .enumerate()
             .filter(|(_, column)| *column == "_refnix_id");
-        let (index, _) = ids.next().ok_or(Error::MissingSelectedModelId)?;
-        if ids.next().is_some() {
-            return MissingSelectedModelIdSnafu.fail();
-        }
+        let (index, _) = ids.next().context(MissingSelectedModelIdSnafu)?;
+        ensure!(ids.next().is_none(), MissingSelectedModelIdSnafu);
         &row[index]
     } else {
         &row["_refnix_id"]
@@ -56,7 +64,7 @@ pub(crate) fn model_id(result: &serde_json::Value) -> Result<String, Error> {
     id.as_str()
         .filter(|id| !id.trim().is_empty())
         .map(str::to_owned)
-        .ok_or(Error::MissingSelectedModelId)
+        .context(MissingSelectedModelIdSnafu)
 }
 
 /// Run a SELECT over the catalogs referenced by one verified snapshot.
@@ -153,17 +161,17 @@ fn select(
     };
     let payload = Glue::new(storage).execute_stmt(plan).context(EngineSnafu)?;
     let output = match payload {
-        Payload::Select { labels, rows } => {
-            let rows = json_rows(rows.into_iter().map(Value::List))?;
-            serde_json::json!({ "columns": labels, "rows": rows })
-        }
-        Payload::SelectMap(rows) => {
-            let rows = json_rows(rows.into_iter().map(Value::Map))?;
-            serde_json::json!({ "rows": rows })
-        }
+        Payload::Select { labels, rows } => SelectResult {
+            columns: Some(labels),
+            rows: json_rows(rows.into_iter().map(Value::List))?,
+        },
+        Payload::SelectMap(rows) => SelectResult {
+            columns: None,
+            rows: json_rows(rows.into_iter().map(Value::Map))?,
+        },
         _ => return ReadOnlySnafu.fail(),
     };
-    Ok(output)
+    serde_json::to_value(output).context(EncodeResultSnafu)
 }
 
 fn json_rows(rows: impl Iterator<Item = Value>) -> Result<Vec<serde_json::Value>, Error> {
@@ -224,9 +232,16 @@ impl Store for Catalog<'_> {
         let table = table.to_owned();
         Ok(Box::new(data.lines().enumerate().map(
             move |(line, row)| {
-                let value = Value::parse_json_map(row).map_err(|source| {
+                let mut value = Value::parse_json_map(row).map_err(|source| {
                     GlueError::StorageMsg(format!("{table} JSONL line {}: {source}", line + 1))
                 })?;
+                if table == "models"
+                    && let Value::Map(fields) = &mut value
+                {
+                    fields
+                        .entry("_refnix_published_at".into())
+                        .or_insert(Value::Null);
+                }
                 Ok((Key::U64(line as u64), vec![value]))
             },
         )))
@@ -243,3 +258,17 @@ impl Metadata for Catalog<'_> {}
 impl NativeQuery for Catalog<'_> {}
 impl CustomFunction for Catalog<'_> {}
 impl CustomFunctionMut for Catalog<'_> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_rows_have_an_unknown_publication_time() {
+        let (plan, _) =
+            prepare("SELECT _refnix_published_at FROM models WHERE _refnix_published_at IS NULL")
+                .unwrap();
+        let rows = select(plan, Some(br#"{"_refnix_id":"model:legacy"}"#), None).unwrap();
+        assert_eq!(rows["rows"], serde_json::json!([[null]]));
+    }
+}

@@ -9,7 +9,7 @@ mod reader;
 mod writer;
 
 use serde::{Serialize, de::DeserializeOwned};
-use snafu::{OptionExt, ResultExt, Snafu};
+use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{
     cell::Cell,
     ffi::{CStr, CString, c_char},
@@ -26,8 +26,6 @@ enum Error {
     Missing { argument: &'static str },
     #[snafu(display("{argument} must be nonempty UTF-8 without NUL bytes"))]
     Invalid { argument: &'static str },
-    #[snafu(display("choose either version or min_version"))]
-    VersionFilter,
     #[snafu(display("{argument} is not valid UTF-8: {source}"))]
     Encoding {
         source: std::str::Utf8Error,
@@ -42,34 +40,11 @@ enum Error {
     Output { source: serde_json::Error },
     #[snafu(display("could not initialize Artim runtime: {source}"))]
     Runtime { source: std::io::Error },
-    #[snafu(display("Artim reader: {source}"))]
-    Read { source: artim_reader::Error },
+    #[snafu(transparent)]
+    Reader { source: reader::Error },
     #[cfg(feature = "writer")]
-    #[snafu(display("Artim writer: {source}"))]
-    Write { source: artim_writer::Error },
-    #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
-    #[snafu(display("could not read current snapshot: {source}"))]
-    Snapshot { source: artim_core::registry::Error },
-    #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
-    #[snafu(display("snapshot {expected:?} is no longer current (current: {current:?})"))]
-    Stale { expected: String, current: String },
-    #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
-    #[snafu(display("{operation}: {source}"))]
-    Publish {
-        source: Box<dyn std::error::Error + Send + Sync>,
-        operation: &'static str,
-    },
-    #[cfg(any(feature = "huggingface", feature = "modelscope"))]
-    #[snafu(display("set {variable} to publish to this backend"))]
-    Credential { variable: &'static str },
-    #[cfg(feature = "writer")]
-    #[snafu(display(
-        "expected publication backend huggingface, modelscope, or s3, got {backend:?}"
-    ))]
-    TargetBackend { backend: String },
-    #[cfg(feature = "writer")]
-    #[snafu(display("enable feature {feature:?} to publish to this backend"))]
-    Unsupported { feature: &'static str },
+    #[snafu(transparent)]
+    Writer { source: writer::Error },
     #[snafu(display(
         "Artim API calls cannot be made from an Artim callback or an active Tokio runtime"
     ))]
@@ -85,18 +60,13 @@ pub struct ArtimResult {
 impl Error {
     fn status(&self) -> i32 {
         match self {
-            Self::VersionFilter
-            | Self::Missing { .. }
+            Self::Missing { .. }
             | Self::Invalid { .. }
             | Self::Encoding { .. }
             | Self::Input { .. } => 1,
-            Self::Read {
-                source: artim_reader::Error::InvalidMinimumVersion { .. },
-            } => 1,
+            Self::Reader { source } => source.status(),
             #[cfg(feature = "writer")]
-            Self::TargetBackend { .. } => 1,
-            #[cfg(feature = "writer")]
-            Self::Unsupported { .. } => 3,
+            Self::Writer { source } => source.status(),
             _ => 2,
         }
     }
@@ -138,9 +108,10 @@ fn api(operation: impl FnOnce() -> Result<ArtimResult>) -> ArtimResult {
 
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         ACTIVE.with(|active| {
-            if active.get() || tokio::runtime::Handle::try_current().is_ok() {
-                return Err(Error::Reentrant);
-            }
+            ensure!(
+                !active.get() && tokio::runtime::Handle::try_current().is_err(),
+                ReentrantSnafu
+            );
             active.set(true);
             let _reset = Reset(active);
             operation()
@@ -207,11 +178,11 @@ unsafe fn text<'a>(value: *const c_char, argument: &'static str) -> Result<&'a s
 }
 
 fn nonempty<'a>(value: &'a str, argument: &'static str) -> Result<&'a str> {
-    if value.is_empty() || value.contains('\0') {
-        InvalidSnafu { argument }.fail()
-    } else {
-        Ok(value)
-    }
+    ensure!(
+        !value.is_empty() && !value.contains('\0'),
+        InvalidSnafu { argument }
+    );
+    Ok(value)
 }
 
 fn input<T: DeserializeOwned>(value: &str, argument: &'static str) -> Result<T> {
@@ -224,12 +195,12 @@ unsafe fn handle<'a, T>(ptr: *const T) -> Result<&'a T> {
 }
 
 unsafe fn init_handle<T>(out: *mut *mut T) -> Result<()> {
-    if out.is_null() {
-        return MissingSnafu {
-            argument: "out_handle",
+    ensure!(
+        !out.is_null(),
+        MissingSnafu {
+            argument: "out_handle"
         }
-        .fail();
-    }
+    );
     // SAFETY: The caller supplies writable storage for one handle pointer.
     unsafe { out.write(ptr::null_mut()) };
     Ok(())

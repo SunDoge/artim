@@ -1,9 +1,33 @@
-use crate::{
-    GroupEntrypointSnafu, GroupMemberSnafu, GroupNotFoundSnafu, GroupRuntime, ModelFile,
-    ModelGroup, PreparedModel, RegistrySnafu, Result, SnapshotReader, prepare_model,
-};
+use crate::{GroupRuntime, ModelFile, ModelGroup, PreparedModel, SnapshotReader, prepare_model};
 use serde::Serialize;
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, Snafu, ensure};
+
+#[derive(Debug, Snafu)]
+pub enum Error {
+    #[snafu(display("registry query failed"))]
+    Registry { source: artim_core::registry::Error },
+    #[snafu(display("could not prepare model {model_id:?} in group {group_id:?}: {source}"))]
+    PrepareModel {
+        #[snafu(source(from(crate::Error, Box::new)))]
+        source: Box<crate::Error>,
+        group_id: String,
+        model_id: String,
+    },
+    #[snafu(display("model group {id:?} was not found in this snapshot"))]
+    GroupNotFound { id: String },
+    #[snafu(display("model group {group_id:?} references missing model {model_id:?}"))]
+    GroupMember { group_id: String, model_id: String },
+    #[snafu(display(
+        "component {component:?} in group {group_id:?} declares entrypoint {path:?} outside its listed files"
+    ))]
+    GroupEntrypoint {
+        group_id: String,
+        component: String,
+        path: String,
+    },
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ListedGroup {
@@ -96,16 +120,19 @@ pub(crate) async fn resolve_group(
                 group_id,
                 model_id: &member.model_id,
             })?;
-        let model = prepare_model(&object)?;
+        let model = prepare_model(&object).context(PrepareModelSnafu {
+            group_id,
+            model_id: &member.model_id,
+        })?;
         let mut files = model.metadata.files.clone();
-        if !member.includes_entrypoint(files.iter().map(|file| file.path.as_str())) {
-            return GroupEntrypointSnafu {
+        ensure!(
+            member.includes_entrypoint(files.iter().map(|file| file.path.as_str())),
+            GroupEntrypointSnafu {
                 group_id,
                 component: &member.name,
                 path: member.entrypoint.unwrap_or_default(),
             }
-            .fail();
-        }
+        );
         let entrypoint = if let Some(path) = member.entrypoint {
             format!("{}/{path}", member.name)
         } else {

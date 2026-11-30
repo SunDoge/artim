@@ -16,7 +16,9 @@ blobs/blake3/<digest>
 
 `HEAD` is a JSON document containing a format version, snapshot ID, sequence,
 and the exact digest and size of the snapshot document. Each snapshot references
-its parent, its three catalogs, and managed blobs. Immutable references use tagged
+its parent, its three catalogs, and managed blobs. New snapshots record
+`published_at` in UTC RFC 3339 when the writer prepares the publication. Exporting
+the same snapshot preserves that timestamp. Immutable references use tagged
 `blake3:<hex>` digests. Digests cover the exact stored bytes.
 
 A single writer stages model records and groups, materializes the next catalogs,
@@ -31,15 +33,21 @@ Each row is one UTF-8 JSON value terminated by LF.
 - `models` contains model metadata, including project-defined JSON fields.
   `_refnix_id` identifies the record, `_refnix_release_seq` orders published
   models, and `_refnix_size` gives the sum of installed file bytes.
+  `_refnix_published_at` records the model's first Artim publication as UTC
+  RFC 3339 with nine fractional digits for SQL comparisons.
   An optional `_refnix_schema` carries the exact JSON Schema text.
 - `model_files` has one row per installed model path. A row carries
   `model_id`, `path`, optional `role`, `digest`, `size`, `uri`, and a
   complete `blob` reference with tagged digests and all mirror URIs.
-- `groups` carries group IDs and immutable installation manifests. A manifest
-  records the mode, runtime, and ordered named members. Each member refers to
+- `groups` carries group IDs, their first Artim `published_at`, and immutable
+  installation manifests. A manifest records the mode, runtime, and ordered
+  named members. Each member refers to
   an exact model ID and can declare an entrypoint relative to its own directory.
   Publication validates references and entrypoints. Use a new group ID for a
   different combination.
+
+Historical records without timestamps retain an unknown publication time.
+Subsequent snapshots preserve the original value for each existing record.
 
 SQL loads only the two model catalogs used by the statement. Planning loads
 the selected snapshot's metadata and produces exact component paths, entrypoints,

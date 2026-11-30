@@ -25,6 +25,7 @@ futures-util = "0.3.31"
 gluesql-core = "=0.21.0"
 hf-hub = { version = "1.0.0", features = ["rustls-tls"] }
 hex = "0.4"
+jiff = { version = "1.0.3", default-features = false, features = ["std", "serde"] }
 jsonschema = { version = "0.63.1", default-features = false }
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }

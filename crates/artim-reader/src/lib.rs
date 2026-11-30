@@ -12,7 +12,7 @@ use reqwest::{
     header::{AUTHORIZATION, CONTENT_RANGE, HeaderMap, HeaderValue, RANGE, USER_AGENT},
 };
 use sha2::{Digest as _, Sha256};
-use snafu::{OptionExt, ResultExt, Snafu};
+use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -31,9 +31,13 @@ mod installation;
 pub mod sql;
 
 pub use artim_core::model_group::{GroupMember, GroupRuntime, ModelGroup};
-pub use group_plan::{GroupPlan, ListedGroup, PlannedComponent, group_plan, list_model_groups};
+pub use group_plan::{
+    Error as GroupPlanError, GroupPlan, ListedGroup, PlannedComponent, group_plan,
+    list_model_groups,
+};
 pub use installation::{
-    INSTALLATION_RECEIPT, InstalledFile, ModelInstallation, model_installation,
+    Error as InstallationError, INSTALLATION_RECEIPT, InstalledFile, ModelInstallation,
+    model_installation,
 };
 
 #[derive(Debug, Snafu)]
@@ -70,18 +74,8 @@ pub enum Error {
     Sql { source: sql::Error },
     #[snafu(display("model object {id:?} was not found"))]
     ModelNotFound { id: String },
-    #[snafu(display("model group {id:?} was not found in this snapshot"))]
-    GroupNotFound { id: String },
-    #[snafu(display("model group {group_id:?} references missing model {model_id:?}"))]
-    GroupMember { group_id: String, model_id: String },
-    #[snafu(display(
-        "component {component:?} in group {group_id:?} declares entrypoint {path:?} outside its listed files"
-    ))]
-    GroupEntrypoint {
-        group_id: String,
-        component: String,
-        path: String,
-    },
+    #[snafu(transparent)]
+    GroupPlan { source: group_plan::Error },
     #[snafu(display("multiple model objects matched {name:?} version {version:?}"))]
     AmbiguousModelVersion { name: String, version: String },
     #[snafu(display(
@@ -114,13 +108,8 @@ pub enum Error {
     SizeMismatch { expected: u64, actual: u64 },
     #[snafu(display("downloaded blob digest mismatch: expected {expected}, got {actual}"))]
     DigestMismatch { expected: String, actual: String },
-    #[snafu(display("invalid model installation receipt {}: {source}", path.display()))]
-    InstallationFormat {
-        source: serde_json::Error,
-        path: PathBuf,
-    },
-    #[snafu(display("could not publish model installation receipt {}: {source}", path.display()))]
-    StoreInstallation { source: StoreError, path: PathBuf },
+    #[snafu(transparent)]
+    Installation { source: installation::Error },
     #[snafu(display("I/O error while {operation} {}", path.display()))]
     Io {
         source: std::io::Error,
@@ -415,17 +404,17 @@ impl ArtimReader {
 
     /// Read the immutable group manifest from the pinned snapshot.
     pub async fn model_group(&self, group_id: &str) -> Result<ModelGroup> {
-        group_plan::read_group(&self.reader, group_id).await
+        Ok(group_plan::read_group(&self.reader, group_id).await?)
     }
 
     /// Resolve the group into an exact file plan without requesting artifact blobs.
     pub async fn group_plan(&self, group_id: &str) -> Result<GroupPlan> {
-        group_plan(&self.reader, group_id).await
+        Ok(group_plan(&self.reader, group_id).await?)
     }
 
     /// List group manifests in the pinned snapshot without loading artifact files.
     pub async fn model_groups(&self) -> Result<Vec<ListedGroup>> {
-        list_model_groups(&self.reader).await
+        Ok(list_model_groups(&self.reader).await?)
     }
 
     /// Download a group into named component directories using the same resolver as planning.
@@ -604,9 +593,7 @@ impl ArtimReader {
             .iter()
             .filter_map(|uri| self.resolve_mirror(uri))
             .collect();
-        if mirrors.is_empty() {
-            return MissingHttpMirrorSnafu.fail();
-        }
+        ensure!(!mirrors.is_empty(), MissingHttpMirrorSnafu);
         for (index, mirror) in mirrors.into_iter().enumerate() {
             let attempt = index + 1;
             self.emit(DownloadEvent::MirrorStarted {
@@ -796,13 +783,13 @@ impl ArtimReader {
                 operation: "syncing temporary blob",
                 path: &temporary,
             })?;
-            if size != context.expected_size {
-                return SizeMismatchSnafu {
+            ensure!(
+                size == context.expected_size,
+                SizeMismatchSnafu {
                     expected: context.expected_size,
                     actual: size,
                 }
-                .fail();
-            }
+            );
             self.emit(DownloadEvent::Verifying {
                 object_id: context.object_id.to_owned(),
                 path: context.relative_path.to_owned(),
@@ -1078,9 +1065,10 @@ fn build_client(token: Option<&str>, proxy: Option<&str>) -> Result<Client> {
 }
 
 fn normalize_base_url(value: &str) -> Result<String> {
-    if !(value.starts_with("https://") || value.starts_with("http://")) {
-        return InvalidBaseUrlSnafu { url: value }.fail();
-    }
+    ensure!(
+        (value.starts_with("https://") || value.starts_with("http://")),
+        InvalidBaseUrlSnafu { url: value }
+    );
     Ok(format!("{}/", value.trim_end_matches('/')))
 }
 
@@ -1116,9 +1104,7 @@ fn prepare_model(object: &ModelRecord) -> Result<PreparedModel> {
             executable: file.executable,
         })
         .collect::<Vec<_>>();
-    if files.is_empty() {
-        return NoModelFilesSnafu { id: &object.id }.fail();
-    }
+    ensure!(!files.is_empty(), NoModelFilesSnafu { id: &object.id });
     Ok(PreparedModel { metadata, files })
 }
 
@@ -1129,9 +1115,7 @@ fn manifest_file_metadata(model: &Model) -> Result<Vec<ModelFile>> {
         .iter()
         .map(|file| {
             let blob = &file.blob;
-            if blob.digests.is_empty() {
-                return MissingDigestSnafu.fail();
-            }
+            ensure!(!blob.digests.is_empty(), MissingDigestSnafu);
             Ok(ModelFile {
                 path: file.path.clone(),
                 description: file.description.clone(),
@@ -1149,49 +1133,53 @@ fn validate_manifest_paths(files: &[ArtifactFile]) -> Result<()> {
     let mut portable_paths = HashSet::with_capacity(files.len());
     for file in files {
         validate_artifact_path(&file.path)?;
-        if !paths.insert(file.path.as_str()) {
-            return DuplicateArtifactPathSnafu { path: &file.path }.fail();
-        }
+        ensure!(
+            paths.insert(file.path.as_str()),
+            DuplicateArtifactPathSnafu { path: &file.path }
+        );
         let portable = file.path.to_ascii_lowercase();
-        if !portable_paths.insert(portable) {
-            return InvalidArtifactPathSnafu {
+        ensure!(
+            portable_paths.insert(portable),
+            InvalidArtifactPathSnafu {
                 path: &file.path,
                 reason: "case-insensitive path collision",
             }
-            .fail();
-        }
+        );
     }
     Ok(())
 }
 
 fn validate_artifact_path(path: &str) -> Result<()> {
-    let invalid = |reason: &'static str| InvalidArtifactPathSnafu { path, reason }.fail();
-    if path.is_empty() {
-        return invalid("path is empty");
-    }
-    if path.starts_with('/') || path.contains('\\') {
-        return invalid("path must be a relative POSIX path");
-    }
-    if path
-        .split('/')
-        .next()
-        .is_some_and(|component| component.eq_ignore_ascii_case(installation::STATE_DIR))
-    {
-        return invalid("path is reserved for installation state");
-    }
-    if path.chars().any(char::is_control) {
-        return invalid("path contains a control character");
-    }
+    let invalid = |reason: &'static str| InvalidArtifactPathSnafu { path, reason };
+    ensure!(!path.is_empty(), invalid("path is empty"));
+    ensure!(
+        !path.starts_with('/') && !path.contains('\\'),
+        invalid("path must be a relative POSIX path")
+    );
+    ensure!(
+        !path
+            .split('/')
+            .next()
+            .is_some_and(|component| component.eq_ignore_ascii_case(installation::STATE_DIR)),
+        invalid("path is reserved for installation state")
+    );
+    ensure!(
+        !path.chars().any(char::is_control),
+        invalid("path contains a control character")
+    );
     for component in path.split('/') {
-        if component.is_empty() || component == "." || component == ".." {
-            return invalid("path contains an empty, current, or parent component");
-        }
-        if component.contains(':') || component.ends_with(['.', ' ']) {
-            return invalid("path component is not portable");
-        }
-        if component.to_ascii_lowercase().ends_with(".refnix-part") {
-            return invalid("path is reserved for partial downloads");
-        }
+        ensure!(
+            !component.is_empty() && component != "." && component != "..",
+            invalid("path contains an empty, current, or parent component")
+        );
+        ensure!(
+            !component.contains(':') && !component.ends_with(['.', ' ']),
+            invalid("path component is not portable")
+        );
+        ensure!(
+            !component.to_ascii_lowercase().ends_with(".refnix-part"),
+            invalid("path is reserved for partial downloads")
+        );
     }
     Ok(())
 }
@@ -1346,15 +1334,14 @@ fn validate_content_range(
             total.parse::<u64>().ok()?,
         ))
     });
-    if !matches!(parsed, Some((start, end, total)) if start == expected && end >= start && end < total && total == expected_total)
-    {
-        return InvalidContentRangeSnafu {
+    ensure!(
+        matches!(parsed, Some((start, end, total)) if start == expected && end >= start && end < total && total == expected_total),
+        InvalidContentRangeSnafu {
             url,
             value,
             expected,
         }
-        .fail();
-    }
+    );
     Ok(())
 }
 
@@ -1370,13 +1357,13 @@ fn verify_download_digests(
             Algorithm::Sha256 => sha256,
             Algorithm::Blake3 => blake3,
         };
-        if expected.as_bytes() != &actual {
-            return DigestMismatchSnafu {
+        ensure!(
+            expected.as_bytes() == &actual,
+            DigestMismatchSnafu {
                 expected: expected.to_string(),
                 actual: hex_string(&actual),
             }
-            .fail();
-        }
+        );
     }
     Ok(())
 }
@@ -1394,9 +1381,10 @@ fn select_exact_model(objects: Vec<ModelRecord>, name: &str, version: &str) -> R
     let object = matching.next().context(ModelNotFoundSnafu {
         id: format!("{name}@{version}"),
     })?;
-    if matching.next().is_some() {
-        return AmbiguousModelVersionSnafu { name, version }.fail();
-    }
+    ensure!(
+        matching.next().is_none(),
+        AmbiguousModelVersionSnafu { name, version }
+    );
     Ok(object)
 }
 

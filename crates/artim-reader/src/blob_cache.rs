@@ -1,11 +1,25 @@
 use crate::{
-    Algorithm, Digest, FileDownloadContext, IoSnafu, Result, Sha256, installation::missing_as_none,
+    Algorithm, Digest, FileDownloadContext, Sha256, installation::missing_as_none,
     reject_symlink_if_present, set_executable, verify_download_digests,
 };
 use sha2::Digest as _;
-use snafu::ResultExt;
+use snafu::{ResultExt, Snafu};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(Debug, Snafu)]
+pub(crate) enum Error {
+    #[snafu(display("could not use cached blob: {source}"))]
+    CacheAccess { source: crate::Error },
+    #[snafu(display("I/O error while {operation} {}", path.display()))]
+    Io {
+        source: std::io::Error,
+        operation: &'static str,
+        path: PathBuf,
+    },
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn digest_id(digest: &Digest) -> String {
     let algorithm = match digest.algorithm() {
@@ -94,7 +108,9 @@ impl BlobCache {
         {
             return Ok(false);
         }
-        set_executable(&output, &temporary, context.executable).await?;
+        set_executable(&output, &temporary, context.executable)
+            .await
+            .context(CacheAccessSnafu)?;
         commit(output, temporary, target).await?;
         Ok(true)
     }
@@ -110,8 +126,12 @@ impl BlobCache {
         };
         let path = self.path(digest);
         let parent = path.parent().unwrap_or(&self.root);
-        reject_symlink_if_present(&self.root).await?;
-        reject_symlink_if_present(parent).await?;
+        reject_symlink_if_present(&self.root)
+            .await
+            .context(CacheAccessSnafu)?;
+        reject_symlink_if_present(parent)
+            .await
+            .context(CacheAccessSnafu)?;
         tokio::fs::create_dir_all(parent).await.context(IoSnafu {
             operation: "creating blob cache directory",
             path: parent,

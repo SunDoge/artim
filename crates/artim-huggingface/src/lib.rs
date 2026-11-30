@@ -20,7 +20,7 @@ use reqwest::{
     StatusCode,
     header::{AUTHORIZATION, CONTENT_LENGTH, ETAG, HeaderMap, HeaderValue, USER_AGENT},
 };
-use snafu::{OptionExt, ResultExt, Snafu};
+use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -260,13 +260,13 @@ impl ImportedFileMetadata {
                     path: &self.filename,
                 }),
             40 if self.etag.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
-                if self.file_size > MAX_INLINE_IMPORT_BYTES {
-                    return InlineImportTooLargeSnafu {
+                ensure!(
+                    self.file_size <= MAX_INLINE_IMPORT_BYTES,
+                    InlineImportTooLargeSnafu {
                         path: &self.filename,
                         size: self.file_size,
                     }
-                    .fail();
-                }
+                );
                 Ok(None)
             }
             _ => MissingLfsMetadataSnafu {
@@ -403,14 +403,14 @@ impl HuggingFacePublisher {
                 let remote = serde_json::from_slice::<Head>(&remote).context(DecodeSnafu {
                     kind: "existing remote HEAD",
                 })?;
-                if remote.sequence >= snapshot.sequence {
-                    return StaleSnapshotSnafu {
+                ensure!(
+                    remote.sequence < snapshot.sequence,
+                    StaleSnapshotSnafu {
                         commit: parent,
                         remote_sequence: remote.sequence,
                         local_sequence: snapshot.sequence,
                     }
-                    .fail();
-                }
+                );
                 false
             }
         } else {
@@ -431,12 +431,12 @@ impl HuggingFacePublisher {
             .collect::<HashSet<_>>();
         for file in &self.repository_files {
             validate_publication_file(file, &self.prefix)?;
-            if !remote_paths.insert(file.remote_path.clone()) {
-                return DuplicatePublicationPathSnafu {
+            ensure!(
+                remote_paths.insert(file.remote_path.clone()),
+                DuplicatePublicationPathSnafu {
                     path: &file.remote_path,
                 }
-                .fail();
-            }
+            );
             pending.push(file.clone());
         }
 
@@ -551,9 +551,10 @@ impl HuggingFaceModelImporter {
         let mut model_licenses = Vec::new();
         let mut remaining = MAX_LICENSE_BYTES;
         for (target, document) in &self.licenses {
-            if document.content.is_empty() || document.content.len() > remaining {
-                return InvalidLicenseSizeSnafu.fail();
-            }
+            ensure!(
+                !document.content.is_empty() && document.content.len() <= remaining,
+                InvalidLicenseSizeSnafu
+            );
             remaining -= document.content.len();
             if let Some(path) = target {
                 let mut found = false;
@@ -563,9 +564,7 @@ impl HuggingFaceModelImporter {
                         break;
                     }
                 }
-                if !found {
-                    return UnknownLicensePathSnafu { path }.fail();
-                }
+                ensure!(found, UnknownLicensePathSnafu { path });
                 file_licenses
                     .entry(path.clone())
                     .or_default()
@@ -597,14 +596,14 @@ impl HuggingFaceModelImporter {
             let metadata =
                 read_import_metadata(&metadata_client, &self.repository_id, &commit_oid, path)
                     .await?;
-            if metadata.commit_hash != commit_oid {
-                return ImportRevisionChangedSnafu {
+            ensure!(
+                metadata.commit_hash == commit_oid,
+                ImportRevisionChangedSnafu {
                     path,
                     expected: &commit_oid,
                     actual: metadata.commit_hash,
                 }
-                .fail();
-            }
+            );
             let digest = if let Some(digest) = metadata.linked_digest()? {
                 digest
             } else {
@@ -616,14 +615,14 @@ impl HuggingFaceModelImporter {
                     .await
                     .context(InlineImportDownloadSnafu { path })?;
                 let actual = bytes.len() as u64;
-                if actual != metadata.file_size {
-                    return SizeMismatchSnafu {
+                ensure!(
+                    actual == metadata.file_size,
+                    SizeMismatchSnafu {
                         path,
                         expected: metadata.file_size,
                         actual,
                     }
-                    .fail();
-                }
+                );
                 sha256(&bytes)
             };
             entries.push(ImportedFile {
@@ -900,9 +899,10 @@ async fn read_import_metadata(
         path,
     })?;
     let status = response.status();
-    if !status.is_success() && !status.is_redirection() {
-        return ImportHttpStatusSnafu { path, status }.fail();
-    }
+    ensure!(
+        status.is_success() || status.is_redirection(),
+        ImportHttpStatusSnafu { path, status }
+    );
     let headers = response.headers();
     let commit_hash = import_header(headers, "x-repo-commit", path)?;
     let etag = headers
@@ -965,23 +965,21 @@ fn validate_import_spec(
     specification: &HuggingFaceModelImportSpec,
     strip_prefix: Option<&str>,
 ) -> Result<()> {
-    if specification.files.is_empty() {
-        return EmptyImportSnafu.fail();
-    }
-    if specification.object_id.trim().is_empty() {
-        return InvalidImportPathSnafu {
+    ensure!(!specification.files.is_empty(), EmptyImportSnafu);
+    ensure!(
+        !specification.object_id.trim().is_empty(),
+        InvalidImportPathSnafu {
             path: &specification.object_id,
             reason: "object ID must not be empty",
         }
-        .fail();
-    }
-    if specification.name.trim().is_empty() != specification.version.trim().is_empty() {
-        return InvalidImportPathSnafu {
+    );
+    ensure!(
+        specification.name.trim().is_empty() == specification.version.trim().is_empty(),
+        InvalidImportPathSnafu {
             path: &specification.object_id,
             reason: "provide both model name and version or omit both",
         }
-        .fail();
-    }
+    );
     if let Some(prefix) = strip_prefix {
         validate_repo_path(prefix.trim_matches('/'))?;
     }
@@ -989,36 +987,36 @@ fn validate_import_spec(
     let mut targets = HashSet::new();
     for source in &specification.files {
         validate_repo_path(source)?;
-        if !sources.insert(source) {
-            return InvalidImportPathSnafu {
+        ensure!(
+            sources.insert(source),
+            InvalidImportPathSnafu {
                 path: source,
                 reason: "source path was specified more than once",
             }
-            .fail();
-        }
+        );
         let target = artifact_path(source, strip_prefix)?;
-        if !targets.insert(target.clone()) {
-            return DuplicateArtifactPathSnafu { path: target }.fail();
-        }
+        ensure!(
+            targets.insert(target.clone()),
+            DuplicateArtifactPathSnafu { path: target }
+        );
     }
     Ok(())
 }
 
 fn validate_repo_path(path: &str) -> Result<()> {
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.ends_with('/')
-        || path.contains('\\')
-        || path
-            .split('/')
-            .any(|component| component.is_empty() || component == "." || component == "..")
-    {
-        return InvalidImportPathSnafu {
+    ensure!(
+        !path.is_empty()
+            && !path.starts_with('/')
+            && !path.ends_with('/')
+            && !path.contains('\\')
+            && !path
+                .split('/')
+                .any(|component| component.is_empty() || component == "." || component == ".."),
+        InvalidImportPathSnafu {
             path,
             reason: "expected a portable repository-relative file path",
         }
-        .fail();
-    }
+    );
     Ok(())
 }
 
@@ -1095,6 +1093,7 @@ fn build_imported_model(
         id: specification.object_id,
         model,
         schema: None,
+        published_at: None,
     })
 }
 
@@ -1165,64 +1164,63 @@ fn publication_operation(file: &PublicationFile) -> CommitOperation {
 }
 
 fn validate_publication_file(file: &PublicationFile, registry_prefix: &str) -> Result<()> {
-    if !file.local_path.is_file() {
-        return InvalidPublicationSourceSnafu {
+    ensure!(
+        file.local_path.is_file(),
+        InvalidPublicationSourceSnafu {
             path: &file.local_path,
         }
-        .fail();
-    }
-    if file.remote_path.is_empty()
-        || file.remote_path.starts_with('/')
-        || file.remote_path.ends_with('/')
-        || file.remote_path.contains('\\')
-        || file
-            .remote_path
-            .split('/')
-            .any(|component| component.is_empty() || component == "." || component == "..")
-    {
-        return InvalidPublicationPathSnafu {
+    );
+    ensure!(
+        !file.remote_path.is_empty()
+            && !file.remote_path.starts_with('/')
+            && !file.remote_path.ends_with('/')
+            && !file.remote_path.contains('\\')
+            && !file
+                .remote_path
+                .split('/')
+                .any(|component| component.is_empty() || component == "." || component == ".."),
+        InvalidPublicationPathSnafu {
             path: &file.remote_path,
             reason: "expected a portable repository-relative file path",
         }
-        .fail();
-    }
-    if file.remote_path == registry_prefix
-        || file.remote_path.starts_with(&format!("{registry_prefix}/"))
-        || registry_prefix.starts_with(&format!("{}/", file.remote_path))
-        || file
-            .remote_path
-            .split('/')
-            .any(|part| matches!(part, ".gitattributes" | ".git"))
-    {
-        return InvalidPublicationPathSnafu {
+    );
+    ensure!(
+        file.remote_path != registry_prefix
+            && !file.remote_path.starts_with(&format!("{registry_prefix}/"))
+            && !registry_prefix.starts_with(&format!("{}/", file.remote_path))
+            && !file
+                .remote_path
+                .split('/')
+                .any(|part| matches!(part, ".gitattributes" | ".git")),
+        InvalidPublicationPathSnafu {
             path: &file.remote_path,
             reason: "repository file cannot overlap the immutable Registry prefix",
         }
-        .fail();
-    }
+    );
     Ok(())
 }
 
 fn split_repo_id(repo_id: &str) -> Result<(&str, &str)> {
-    let Some((owner, name)) = repo_id.split_once('/') else {
-        return InvalidRepoIdSnafu { repo_id }.fail();
-    };
-    if owner.is_empty() || name.is_empty() || name.contains('/') {
-        return InvalidRepoIdSnafu { repo_id }.fail();
-    }
+    let (owner, name) = repo_id
+        .split_once('/')
+        .context(InvalidRepoIdSnafu { repo_id })?;
+    ensure!(
+        !owner.is_empty() && !name.is_empty() && !name.contains('/'),
+        InvalidRepoIdSnafu { repo_id }
+    );
     Ok((owner, name))
 }
 
 fn validate_prefix(prefix: &str) -> Result<()> {
     let path = Path::new(prefix);
-    if prefix.is_empty()
-        || path.is_absolute()
-        || path
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return InvalidPrefixSnafu { prefix }.fail();
-    }
+    ensure!(
+        !prefix.is_empty()
+            && !path.is_absolute()
+            && !path
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_))),
+        InvalidPrefixSnafu { prefix }
+    );
     Ok(())
 }
 
@@ -1261,13 +1259,13 @@ async fn verify_files(
                 operation: "hashing published file",
                 path: Path::new(&file.remote_path),
             })?;
-        if actual != expected {
-            return VerificationSnafu {
+        ensure!(
+            actual == expected,
+            VerificationSnafu {
                 path: &file.remote_path,
                 commit: commit_oid,
             }
-            .fail();
-        }
+        );
     }
     Ok(())
 }

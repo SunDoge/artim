@@ -42,6 +42,7 @@ fn write_record(path: &Path, id: &str, model: Model, schema: Option<String>) {
         id: id.into(),
         model,
         schema,
+        published_at: None,
     };
     std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
 }
@@ -395,6 +396,7 @@ fn group_manifest_pins_exact_ids_and_rejects_missing_members() {
     assert_eq!(inspected["snapshot_id"], plan["snapshot_id"]);
     assert_eq!(inspected["kind"], "group");
     assert_eq!(inspected["manifest"], stored);
+    assert!(inspected["published_at"].as_str().unwrap().ends_with('Z'));
     assert_eq!(plan["total_bytes"], 8);
     assert_eq!(plan["components"][0]["entrypoint"], "llm/model.gguf");
     assert_eq!(plan["components"][1]["entrypoint"], "vision");
@@ -438,10 +440,9 @@ fn local_cli_runs_the_complete_snapshot_workflow() {
     assert!(success(&registry, &["status"]).contains("sequence=1"));
     let status: serde_json::Value =
         serde_json::from_str(&success(&registry, &["status", "--json"])).unwrap();
-    assert_eq!(
-        status,
-        serde_json::json!({"snapshot_id": snapshot, "sequence": 1})
-    );
+    assert_eq!(status["snapshot_id"], snapshot);
+    assert_eq!(status["sequence"], 1);
+    assert!(status["published_at"].as_str().unwrap().ends_with('Z'));
     let summary = success(
         &registry,
         &["models", "--name", "model:one", "--version", "1.0.0"],
@@ -458,6 +459,20 @@ fn local_cli_runs_the_complete_snapshot_workflow() {
     assert_eq!(inspected["kind"], "model");
     assert_eq!(inspected["snapshot_id"], snapshot);
     assert_eq!(inspected["model"]["precision"], "int8");
+    assert_eq!(inspected["published_at"], status["published_at"]);
+    #[cfg(feature = "sql")]
+    {
+        let sql = "SELECT _refnix_published_at FROM models WHERE _refnix_published_at >= '2000-01-01T00:00:00.000000000Z'";
+        let result: serde_json::Value =
+            serde_json::from_str(&success(&registry, &["sql", sql])).unwrap();
+        let rows = result["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let time = row[0].as_str().unwrap();
+            assert_eq!(time.len(), 30);
+            assert!(time.ends_with('Z'));
+        }
+    }
 
     let third_object = directory.path().join("third.json");
     write_model(&third_object, "model:three", "int8");
@@ -475,6 +490,10 @@ fn local_cli_runs_the_complete_snapshot_workflow() {
     .unwrap();
     assert_eq!(historical["snapshot_id"], snapshot);
     assert_eq!(historical["models"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        historical["models"][0]["published_at"],
+        status["published_at"]
+    );
 }
 
 #[test]

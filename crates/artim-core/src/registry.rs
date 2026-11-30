@@ -3,7 +3,7 @@ use crate::{
     model_group::ModelGroup,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use snafu::{OptionExt, ResultExt, Snafu};
+use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::OnceCell;
 
@@ -30,6 +30,8 @@ impl FileRef {
 pub struct Snapshot {
     pub snapshot_id: String,
     pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<jiff::Timestamp>,
     pub parent: Option<FileRef>,
     pub model_catalog: FileRef,
     pub model_files_catalog: FileRef,
@@ -92,6 +94,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub struct GroupRecord {
     pub id: String,
     pub manifest: ModelGroup,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,6 +108,12 @@ pub struct ModelRow {
     #[serde(rename = "_refnix_size")]
     pub size: u64,
     #[serde(
+        rename = "_refnix_published_at",
+        default,
+        serialize_with = "serialize_catalog_timestamp"
+    )]
+    pub published_at: Option<jiff::Timestamp>,
+    #[serde(
         rename = "_refnix_schema",
         default,
         skip_serializing_if = "Option::is_none"
@@ -111,6 +121,17 @@ pub struct ModelRow {
     pub schema: Option<String>,
     #[serde(flatten)]
     pub model: Model,
+}
+
+fn serialize_catalog_timestamp<S: serde::Serializer>(
+    timestamp: &Option<jiff::Timestamp>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match timestamp {
+        // Fixed fractional precision makes UTC strings sort in chronological order in SQL.
+        Some(timestamp) => serializer.collect_str(&format_args!("{timestamp:.9}")),
+        None => serializer.serialize_none(),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -170,24 +191,25 @@ pub fn blob_key(digest: &Digest) -> String {
 }
 
 pub async fn read_head(store: &dyn ReadStore) -> Result<(Head, Snapshot, Vec<u8>)> {
-    if !store.exists(HEAD).await.context(StoreSnafu)? {
-        return NoSnapshotSnafu.fail();
-    }
+    ensure!(
+        store.exists(HEAD).await.context(StoreSnafu)?,
+        NoSnapshotSnafu
+    );
     let bytes = store.get(HEAD).await.context(StoreSnafu)?;
     let head: Head = serde_json::from_slice(&bytes).context(HeadFormatSnafu)?;
-    if head.format != FORMAT {
-        return UnsupportedFormatSnafu {
+    ensure!(
+        head.format == FORMAT,
+        UnsupportedFormatSnafu {
             format: head.format,
         }
-        .fail();
-    }
+    );
     let snapshot = load_snapshot(store, &head.snapshot, head.sequence).await?;
-    if snapshot.snapshot_id != head.snapshot_id {
-        return HistorySnafu {
+    ensure!(
+        snapshot.snapshot_id == head.snapshot_id,
+        HistorySnafu {
             id: &head.snapshot_id,
         }
-        .fail();
-    }
+    );
     Ok((head, snapshot, bytes))
 }
 
@@ -200,16 +222,15 @@ pub async fn load_snapshot(
     let key = snapshot_key(reference);
     let bytes = load_verified(store, &key, reference).await?;
     let snapshot: Snapshot = decode(&key, &bytes)?;
-    if sequence == 0
-        || snapshot.sequence != sequence
-        || snapshot.snapshot_id.is_empty()
-        || snapshot.parent.is_some() != (sequence > 1)
-    {
-        return HistorySnafu {
+    ensure!(
+        sequence != 0
+            && snapshot.sequence == sequence
+            && !snapshot.snapshot_id.is_empty()
+            && snapshot.parent.is_some() == (sequence > 1),
+        HistorySnafu {
             id: snapshot.snapshot_id,
         }
-        .fail();
-    }
+    );
     Ok(snapshot)
 }
 
@@ -233,13 +254,15 @@ pub async fn load_verified(
     key: &str,
     reference: &FileRef,
 ) -> Result<Vec<u8>> {
-    if reference.digest.algorithm() != Algorithm::Blake3 {
-        return DigestAlgorithmSnafu { key }.fail();
-    }
+    ensure!(
+        reference.digest.algorithm() == Algorithm::Blake3,
+        DigestAlgorithmSnafu { key }
+    );
     let bytes = store.get(key).await.context(StoreSnafu)?;
-    if bytes.len() as u64 != reference.size || !reference.digest.matches(&bytes) {
-        return DigestMismatchSnafu { key }.fail();
-    }
+    ensure!(
+        bytes.len() as u64 == reference.size && reference.digest.matches(&bytes),
+        DigestMismatchSnafu { key }
+    );
     Ok(bytes)
 }
 
@@ -388,6 +411,7 @@ fn model_record(row: &ModelRow, files: &FileMap) -> ModelRecord {
         id: row.id.clone(),
         model,
         schema: row.schema.clone(),
+        published_at: row.published_at,
     }
 }
 

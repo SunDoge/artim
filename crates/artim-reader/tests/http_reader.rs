@@ -50,6 +50,7 @@ async fn sql_needs_only_head_snapshot_and_catalog_over_http() {
         .stage_model(ModelRecord {
             id: "model:http-sql@1.0.0".into(),
             schema: None,
+            published_at: None,
             model: serde_json::from_value(serde_json::json!({
                 "name":"http-sql", "version":"1.0.0", "format":"onnx", "width":960,
                 "files":[{"path":"runtime/model.onnx", "role":"weight", "blob":blob}],
@@ -183,6 +184,7 @@ async fn check_variant_downloads(name: &str, version: &str) {
                 id: id.into(),
                 model,
                 schema: None,
+                published_at: None,
             })
             .await
             .unwrap();
@@ -257,7 +259,9 @@ async fn check_variant_downloads(name: &str, version: &str) {
         .unwrap();
     assert!(matches!(
         old.model_group("group:models").await,
-        Err(artim_reader::Error::GroupNotFound { .. })
+        Err(artim_reader::Error::GroupPlan {
+            source: artim_reader::GroupPlanError::GroupNotFound { .. }
+        })
     ));
     let plan = reader.group_plan("group:models").await.unwrap();
     assert_eq!(plan.snapshot_id, snapshot.snapshot_id);
@@ -452,6 +456,7 @@ async fn queries_static_registry_and_downloads_model_with_mirror_fallback() {
             id: "model:http-demo".into(),
             model: model.clone(),
             schema: None,
+            published_at: None,
         })
         .await
         .unwrap();
@@ -468,6 +473,7 @@ async fn queries_static_registry_and_downloads_model_with_mirror_fallback() {
             id: "model:http-demo-aux".into(),
             model: auxiliary,
             schema: None,
+            published_at: None,
         })
         .await
         .unwrap();
@@ -490,6 +496,7 @@ async fn queries_static_registry_and_downloads_model_with_mirror_fallback() {
             id: "model:later".into(),
             model: Model::default(),
             schema: None,
+            published_at: None,
         })
         .await
         .unwrap();

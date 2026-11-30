@@ -1,20 +1,57 @@
-use crate::{
-    ArtimResult, Error, WriteSnafu, api, close, handle, init_handle, input, runtime, success, text,
-};
 #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
-use crate::{Result, SnapshotSnafu};
+use crate::Result;
+use crate::{ArtimResult, api, close, handle, init_handle, input, runtime, success, text};
 #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
 use artim_core::{LocalStore, Snapshot, registry::read_head};
 use artim_core::{ModelRecord, model_group::ModelGroup};
 use artim_writer::RegistryWriter;
 #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
 use serde::{Deserialize, Serialize};
-use snafu::ResultExt;
+#[cfg(any(feature = "huggingface", feature = "modelscope"))]
+use snafu::OptionExt;
+use snafu::{ResultExt, Snafu, ensure};
 use std::{
     ffi::c_char,
     path::{Path, PathBuf},
 };
 use tokio::runtime::Runtime;
+
+#[derive(Debug, Snafu)]
+pub(super) enum Error {
+    #[snafu(display("Artim writer: {source}"))]
+    Write { source: artim_writer::Error },
+    #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
+    #[snafu(display("could not read current snapshot: {source}"))]
+    Snapshot { source: artim_core::registry::Error },
+    #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
+    #[snafu(display("snapshot {expected:?} is no longer current (current: {current:?})"))]
+    Stale { expected: String, current: String },
+    #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
+    #[snafu(display("{operation}: {source}"))]
+    Publish {
+        source: Box<dyn std::error::Error + Send + Sync>,
+        operation: &'static str,
+    },
+    #[cfg(any(feature = "huggingface", feature = "modelscope"))]
+    #[snafu(display("set {variable} to publish to this backend"))]
+    Credential { variable: &'static str },
+    #[snafu(display(
+        "expected publication backend huggingface, modelscope, or s3, got {backend:?}"
+    ))]
+    TargetBackend { backend: String },
+    #[snafu(display("enable feature {feature:?} to publish to this backend"))]
+    Unsupported { feature: &'static str },
+}
+
+impl Error {
+    pub(super) fn status(&self) -> i32 {
+        match self {
+            Self::TargetBackend { .. } => 1,
+            Self::Unsupported { .. } => 3,
+            _ => 2,
+        }
+    }
+}
 
 pub struct Writer {
     runtime: Runtime,
@@ -171,14 +208,14 @@ pub unsafe extern "C" fn artim_writer_publish_to(
             Some("modelscope") => ("modelscope", cfg!(feature = "modelscope")),
             Some("s3") => ("s3", cfg!(feature = "s3")),
             value => {
-                return Err(Error::TargetBackend {
-                    backend: value.unwrap_or("").into(),
-                });
+                return TargetBackendSnafu {
+                    backend: value.unwrap_or(""),
+                }
+                .fail()
+                .map_err(Into::into);
             }
         };
-        if !enabled {
-            return Err(Error::Unsupported { feature });
-        }
+        ensure!(enabled, UnsupportedSnafu { feature });
         #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
         {
             let target: Target = input(config, "target")?;
@@ -186,14 +223,15 @@ pub unsafe extern "C" fn artim_writer_publish_to(
                 let (_, snapshot, _) = read_head(&LocalStore::new(&writer.root))
                     .await
                     .context(SnapshotSnafu)?;
-                if snapshot.snapshot_id != expected {
-                    return Err(Error::Stale {
-                        expected: expected.into(),
-                        current: snapshot.snapshot_id,
-                    });
-                }
+                ensure!(
+                    snapshot.snapshot_id == expected,
+                    StaleSnafu {
+                        expected,
+                        current: snapshot.snapshot_id
+                    }
+                );
                 let (backend, revision) = writer.publish_to(target, &snapshot).await?;
-                Ok(Receipt {
+                Ok::<_, crate::Error>(Receipt {
                     backend,
                     snapshot_id: snapshot.snapshot_id,
                     sequence: snapshot.sequence,
@@ -205,7 +243,7 @@ pub unsafe extern "C" fn artim_writer_publish_to(
         #[cfg(not(any(feature = "huggingface", feature = "modelscope", feature = "s3")))]
         {
             let _ = (writer, expected);
-            Err(Error::Unsupported { feature })
+            UnsupportedSnafu { feature }.fail().map_err(Into::into)
         }
     })
 }
@@ -307,5 +345,6 @@ fn credential(variable: &'static str) -> Result<String> {
     std::env::var(variable)
         .ok()
         .filter(|value| !value.is_empty())
-        .ok_or(Error::Credential { variable })
+        .context(CredentialSnafu { variable })
+        .map_err(Into::into)
 }

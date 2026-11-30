@@ -1,6 +1,8 @@
 use artim_core::{
     ArtifactFile, LocalStore, Model, ModelRecord, ObjectStore, ReadStore, SnapshotReader,
-    registry::{Error as ReadError, read_head},
+    registry::{
+        CatalogTable, Error as ReadError, FileRef, Head, catalog_key, read_head, snapshot_key,
+    },
     store::Error as StoreError,
 };
 use artim_writer::{Error, RegistryWriter};
@@ -12,6 +14,7 @@ fn model(id: &str) -> ModelRecord {
         id: id.into(),
         model: Model::default(),
         schema: None,
+        published_at: None,
     }
 }
 
@@ -19,17 +22,21 @@ fn model(id: &str) -> ModelRecord {
 async fn publication_is_idempotent_and_readers_stay_pinned() {
     let root = tempfile::tempdir().unwrap();
     let writer = RegistryWriter::init(root.path()).await.unwrap();
-    let first_model = model("model:first");
+    let mut first_model = model("model:first");
     let id = writer.stage_model(first_model.clone()).await.unwrap();
     assert_eq!(writer.stage_model(first_model.clone()).await.unwrap(), id);
     let first = writer.publish().await.unwrap();
+    assert!(first.published_at.is_some());
+    first_model.published_at = first.published_at;
     let pinned = SnapshotReader::open_local(root.path(), None).await.unwrap();
     assert_eq!(writer.publish().await.unwrap(), first);
-    writer.stage_model(first_model.clone()).await.unwrap();
+    assert_eq!(writer.stage_model(first_model.clone()).await.unwrap(), id);
     assert_eq!(writer.publish().await.unwrap(), first);
-    let second_model = model("model:second");
+    let mut second_model = model("model:second");
     writer.stage_model(second_model.clone()).await.unwrap();
     let second = writer.publish().await.unwrap();
+    assert!(second.published_at.is_some());
+    second_model.published_at = second.published_at;
     assert_eq!(second.sequence, first.sequence + 1);
     let latest = SnapshotReader::open_local(root.path(), None).await.unwrap();
     let reopened = SnapshotReader::open_local(root.path(), Some(&first.snapshot_id))
@@ -38,6 +45,10 @@ async fn publication_is_idempotent_and_readers_stay_pinned() {
     let (older, newest) = tokio::join!(pinned.get(&second_model.id), latest.get(&second_model.id));
     assert!(older.unwrap().is_none());
     assert_eq!(newest.unwrap(), Some(second_model));
+    assert_eq!(
+        latest.get(&first_model.id).await.unwrap(),
+        Some(first_model.clone())
+    );
     assert_eq!(
         reopened.models().await.unwrap().as_slice(),
         std::slice::from_ref(&first_model)
@@ -56,6 +67,45 @@ async fn publication_is_idempotent_and_readers_stay_pinned() {
             .snapshot(),
         &second
     );
+}
+
+#[tokio::test]
+async fn publishing_from_legacy_catalog_preserves_unknown_times() {
+    let root = tempfile::tempdir().unwrap();
+    let writer = RegistryWriter::init(root.path()).await.unwrap();
+    let store = LocalStore::new(root.path());
+    let mut legacy = writer.publish().await.unwrap();
+    let models =
+        b"{\"_refnix_id\":\"model:legacy\",\"_refnix_release_seq\":1,\"_refnix_size\":0}\n";
+    legacy.model_catalog = FileRef::new(models);
+    legacy.published_at = None;
+    store
+        .put_immutable(
+            &catalog_key(CatalogTable::Models, &legacy.model_catalog),
+            models,
+        )
+        .await
+        .unwrap();
+    let bytes = serde_json::to_vec(&legacy).unwrap();
+    let reference = FileRef::new(&bytes);
+    store
+        .put_immutable(&snapshot_key(&reference), &bytes)
+        .await
+        .unwrap();
+    let head = serde_json::to_vec(&Head::new(&legacy, reference)).unwrap();
+    store.put_mutable("HEAD", &head).await.unwrap();
+
+    writer.stage_model(model("model:new")).await.unwrap();
+    let published = writer.publish().await.unwrap();
+    let reader = SnapshotReader::open_local(root.path(), None).await.unwrap();
+    let models = reader.models().await.unwrap();
+    assert_eq!(models[0].id, "model:legacy");
+    assert_eq!(models[0].published_at, None);
+    assert_eq!(models[1].published_at, published.published_at);
+    let pinned = SnapshotReader::open_local(root.path(), Some(&legacy.snapshot_id))
+        .await
+        .unwrap();
+    assert_eq!(pinned.snapshot().published_at, None);
 }
 
 #[tokio::test]

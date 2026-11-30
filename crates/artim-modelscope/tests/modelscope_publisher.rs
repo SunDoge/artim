@@ -13,6 +13,7 @@ fn model_object(id: &str) -> ModelRecord {
         id: id.into(),
         model,
         schema: None,
+        published_at: None,
     }
 }
 

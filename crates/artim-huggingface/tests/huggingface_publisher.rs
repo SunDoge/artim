@@ -13,6 +13,7 @@ fn model_object() -> ModelRecord {
         id: "model:range-test".into(),
         model,
         schema: None,
+        published_at: None,
     }
 }
 

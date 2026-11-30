@@ -1,10 +1,32 @@
-use crate::{
-    InstallationFormatSnafu, IoSnafu, LocalStore, ObjectStore, Result, StoreInstallationSnafu,
-    ensure_safe_download_path, reject_symlink_if_present, validate_artifact_path,
-};
+use crate::{ensure_safe_download_path, reject_symlink_if_present, validate_artifact_path};
+use artim_core::{LocalStore, ObjectStore, store::Error as StoreError};
 use serde::{Deserialize, Serialize};
-use snafu::ResultExt;
-use std::path::Path;
+use snafu::{IntoError, ResultExt, Snafu};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Snafu)]
+pub enum Error {
+    #[snafu(display("unsafe installation path: {source}"))]
+    UnsafePath {
+        #[snafu(source(from(crate::Error, Box::new)))]
+        source: Box<crate::Error>,
+    },
+    #[snafu(display("invalid model installation receipt {}: {source}", path.display()))]
+    InstallationFormat {
+        source: serde_json::Error,
+        path: PathBuf,
+    },
+    #[snafu(display("could not publish model installation receipt {}: {source}", path.display()))]
+    StoreInstallation { source: StoreError, path: PathBuf },
+    #[snafu(display("I/O error while {operation} {}", path.display()))]
+    Io {
+        source: std::io::Error,
+        operation: &'static str,
+        path: PathBuf,
+    },
+}
+
+type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) const STATE_DIR: &str = ".refnix";
 pub const INSTALLATION_RECEIPT: &str = ".refnix/install.json";
@@ -31,11 +53,19 @@ pub async fn model_installation(
     let destination = destination.as_ref();
     let state = destination.join(STATE_DIR);
     let path = destination.join(INSTALLATION_RECEIPT);
-    reject_symlink_if_present(destination).await?;
-    reject_symlink_if_present(&state).await?;
-    reject_symlink_if_present(&path).await?;
+    reject_symlink_if_present(destination)
+        .await
+        .context(UnsafePathSnafu)?;
+    reject_symlink_if_present(&state)
+        .await
+        .context(UnsafePathSnafu)?;
+    reject_symlink_if_present(&path)
+        .await
+        .context(UnsafePathSnafu)?;
     let lock = state.join("install.lock");
-    reject_symlink_if_present(&lock).await?;
+    reject_symlink_if_present(&lock)
+        .await
+        .context(UnsafePathSnafu)?;
     let lock_file = missing_as_none(tokio::fs::File::open(&lock).await).context(IoSnafu {
         operation: "opening model installation status lock",
         path: &lock,
@@ -46,11 +76,11 @@ pub async fn model_installation(
             Ok(()) => Some(file),
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(source) => {
-                return Err(crate::Error::Io {
-                    source: source.into(),
+                return Err(IoSnafu {
                     operation: "locking model installation status",
                     path: lock,
-                });
+                }
+                .into_error(source.into()));
             }
         }
     } else {
@@ -66,9 +96,11 @@ pub async fn model_installation(
     let receipt: ModelInstallation =
         serde_json::from_slice(&bytes).context(InstallationFormatSnafu { path: &path })?;
     for file in &receipt.files {
-        validate_artifact_path(&file.path)?;
+        validate_artifact_path(&file.path).context(UnsafePathSnafu)?;
         let target = destination.join(&file.path);
-        ensure_safe_download_path(destination, &file.path, &target).await?;
+        ensure_safe_download_path(destination, &file.path, &target)
+            .await
+            .context(UnsafePathSnafu)?;
         let meta =
             missing_as_none(tokio::fs::symlink_metadata(&target).await).context(IoSnafu {
                 operation: "checking installed model file",
@@ -83,15 +115,21 @@ pub async fn model_installation(
 
 /// Hold this file open until publication of the completion receipt.
 pub(crate) async fn begin(destination: &Path) -> Result<std::fs::File> {
-    reject_symlink_if_present(destination).await?;
+    reject_symlink_if_present(destination)
+        .await
+        .context(UnsafePathSnafu)?;
     let state = destination.join(STATE_DIR);
-    reject_symlink_if_present(&state).await?;
+    reject_symlink_if_present(&state)
+        .await
+        .context(UnsafePathSnafu)?;
     tokio::fs::create_dir_all(&state).await.context(IoSnafu {
         operation: "creating model installation state directory",
         path: &state,
     })?;
     let lock = state.join("install.lock");
-    reject_symlink_if_present(&lock).await?;
+    reject_symlink_if_present(&lock)
+        .await
+        .context(UnsafePathSnafu)?;
     let lock_file = tokio::fs::OpenOptions::new()
         .read(true)
         .write(true)

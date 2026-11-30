@@ -4,7 +4,7 @@ use crate::{
     registry::{FileRef, blob_key},
 };
 use async_trait::async_trait;
-use snafu::{ResultExt, Snafu};
+use snafu::{ResultExt, Snafu, ensure};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -95,9 +95,10 @@ pub trait ObjectStore: ReadStore {
                 operation: "reading source stream",
                 path: key,
             })?;
-        if bytes.len() as u64 != expected.size || !expected.digest.matches(&bytes) {
-            return IntegritySnafu { key }.fail();
-        }
+        ensure!(
+            bytes.len() as u64 == expected.size && expected.digest.matches(&bytes),
+            IntegritySnafu { key }
+        );
         self.put_immutable(key, &bytes).await
     }
 }
@@ -140,12 +141,12 @@ impl LocalStore {
                         path: &*temp,
                     })?
             };
-            if &actual != expected {
-                return IntegritySnafu {
+            ensure!(
+                &actual == expected,
+                IntegritySnafu {
                     key: format!("import of {}", expected.digest.tagged()),
                 }
-                .fail();
-            }
+            );
         }
         self.install_spooled(&blob_key(&reference.digest), temp, &reference)
             .await?;
@@ -210,9 +211,7 @@ impl LocalStore {
                         operation: "verifying existing immutable object",
                         path: &path,
                     })?;
-                if &actual != expected {
-                    return ImmutableConflictSnafu { path }.fail();
-                }
+                ensure!(&actual == expected, ImmutableConflictSnafu { path });
                 Ok(())
             }
             Err(source) => Err(Error::Io {
@@ -306,9 +305,7 @@ impl ObjectStore for LocalStore {
         let (temporary, actual) = self
             .spool(key, &mut bounded, expected.digest.algorithm())
             .await?;
-        if &actual != expected {
-            return IntegritySnafu { key }.fail();
-        }
+        ensure!(&actual == expected, IntegritySnafu { key });
         self.install_spooled(key, temporary, expected).await
     }
 

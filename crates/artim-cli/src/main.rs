@@ -9,7 +9,7 @@ use artim_writer::RegistryWriter;
 use artim_reader::{ArtimReader, DownloadEvent, ModelVersion, ModelVersionFilter, ReaderBuilder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use snafu::{ResultExt, Snafu};
+use snafu::{ResultExt, Snafu, ensure};
 use std::{
     collections::HashMap,
     io::Write,
@@ -379,6 +379,13 @@ enum PullSelector<'a> {
 struct Skills;
 
 #[derive(Serialize)]
+struct SnapshotStatus<'a> {
+    snapshot_id: &'a str,
+    sequence: u64,
+    published_at: Option<String>,
+}
+
+#[derive(Serialize)]
 struct ModelListing<'a> {
     snapshot_id: &'a str,
     models: &'a [ModelRecord],
@@ -400,8 +407,8 @@ enum InspectedRecord<'a> {
     },
     Group {
         snapshot_id: &'a str,
-        id: &'a str,
-        manifest: &'a ModelGroup,
+        #[serde(flatten)]
+        record: &'a artim_core::registry::GroupRecord,
     },
 }
 
@@ -714,12 +721,12 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
             let manifest: ProjectManifest = toml::from_str(&bytes).context(ManifestSnafu {
                 path: &command.manifest,
             })?;
-            if manifest.schema != 1 {
-                return ManifestSchemaSnafu {
+            ensure!(
+                manifest.schema == 1,
+                ManifestSchemaSnafu {
                     schema: manifest.schema,
                 }
-                .fail();
-            }
+            );
             let mut selected = command
                 .model
                 .iter()
@@ -736,21 +743,21 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                 if let Some(found) = selected.get_mut(model.name.as_str()) {
                     *found = true;
                 }
-                if model.files.is_empty() {
-                    return EmptyModelFilesSnafu { name: model.name }.fail();
-                }
-                if model.name.is_empty() != model.version.is_empty()
-                    || model
-                        .object_id
-                        .as_ref()
-                        .is_some_and(|id| id.trim().is_empty())
-                    || (model.name.is_empty() && model.object_id.is_none())
-                {
-                    return InvalidManifestModelIdentitySnafu {
+                ensure!(
+                    !model.files.is_empty(),
+                    EmptyModelFilesSnafu { name: model.name }
+                );
+                ensure!(
+                    model.name.is_empty() == model.version.is_empty()
+                        && !model
+                            .object_id
+                            .as_ref()
+                            .is_some_and(|id| id.trim().is_empty())
+                        && !(model.name.is_empty() && model.object_id.is_none()),
+                    InvalidManifestModelIdentitySnafu {
                         model_source: model.source,
                     }
-                    .fail();
-                }
+                );
                 let schema = if let Some(path) = model.schema {
                     let path = command
                         .manifest
@@ -774,21 +781,19 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                     ("format", model.format),
                 ] {
                     if let Some(value) = value {
-                        if value.trim().is_empty() {
-                            return EmptyVariantFieldSnafu {
+                        ensure!(
+                            !value.trim().is_empty(),
+                            EmptyVariantFieldSnafu {
                                 model_source: &model.source,
                                 field,
                             }
-                            .fail();
-                        }
+                        );
                         extra.insert(field.to_owned(), value.into());
                     }
                 }
                 let file_count = model.files.len();
                 if let Some(source) = model.source.strip_prefix("ms://") {
-                    if !model.licenses.is_empty() {
-                        return ModelScopeLicensesSnafu.fail();
-                    }
+                    ensure!(model.licenses.is_empty(), ModelScopeLicensesSnafu);
                     let (repository, revision) =
                         source.rsplit_once('@').unwrap_or((source, "master"));
                     let ms_token = std::env::var("MODELSCOPE_API_TOKEN").ok();
@@ -820,9 +825,7 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                     continue;
                 }
                 let source = parse_huggingface_source(&model.source)?;
-                if model.managed {
-                    return UnsupportedManagedSourceSnafu.fail();
-                }
+                ensure!(!model.managed, UnsupportedManagedSourceSnafu);
                 let mut importer =
                     HuggingFaceModelImporter::new(source.repository).revision(source.revision);
                 if let Some(token) = &token {
@@ -853,9 +856,10 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                         .read_to_end(&mut content)
                         .await
                         .context(ReadSnafu { path: &path })?;
-                    if content.is_empty() || content.len() > remaining {
-                        return LicenseSizeSnafu { path }.fail();
-                    }
+                    ensure!(
+                        !content.is_empty() && content.len() <= remaining,
+                        LicenseSizeSnafu { path }
+                    );
                     remaining -= content.len();
                     importer = importer.license(
                         license.applies_to,
@@ -1049,10 +1053,11 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
             let snapshot = reader.snapshot();
             if command.json {
                 print_json(
-                    &serde_json::json!({
-                        "snapshot_id": snapshot.snapshot_id,
-                        "sequence": snapshot.sequence,
-                    }),
+                    &SnapshotStatus {
+                        snapshot_id: &snapshot.snapshot_id,
+                        sequence: snapshot.sequence,
+                        published_at: snapshot.published_at.map(|time| time.to_string()),
+                    },
                     true,
                 )?;
             } else {
@@ -1091,8 +1096,7 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                     print_json(
                         &InspectedRecord::Group {
                             snapshot_id: &reader.snapshot().snapshot_id,
-                            id: &group.id,
-                            manifest: &group.manifest,
+                            record: group,
                         },
                         true,
                     )?;
@@ -1168,9 +1172,12 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
             print_json(&output, command.json)?;
         }
         Command::Models(command) => {
+            ensure!(
+                command.version.is_none() || command.min_version.is_none(),
+                ConflictingVersionFiltersSnafu
+            );
             let filter = match (command.version, command.min_version) {
-                (Some(_), Some(_)) => return ConflictingVersionFiltersSnafu.fail(),
-                (Some(version), None) => Some(ModelVersionFilter::Exact(version)),
+                (Some(version), _) => Some(ModelVersionFilter::Exact(version)),
                 (None, Some(version)) => {
                     Some(ModelVersionFilter::at_least(&version).context(ReaderSnafu)?)
                 }
@@ -1432,11 +1439,13 @@ async fn print_group_info(
         if let Some(id) = group_id {
             let plan = artim_reader::group_plan(&reader, id)
                 .await
+                .map_err(artim_reader::Error::from)
                 .context(ReaderSnafu)?;
             print_json(&plan, source.json)
         } else {
             let groups = artim_reader::list_model_groups(&reader)
                 .await
+                .map_err(artim_reader::Error::from)
                 .context(ReaderSnafu)?;
             print_groups(&reader.snapshot().snapshot_id, &groups, source.json)
         }
@@ -1659,12 +1668,12 @@ fn parse_huggingface_source(value: &str) -> Result<HuggingFaceSource, Error> {
         });
     let valid_repository = repository.split('/').count() == 2
         && repository.split('/').all(|component| !component.is_empty());
-    if !valid_repository || revision.is_empty() {
-        return ModelSourceSnafu {
+    ensure!(
+        valid_repository && !revision.is_empty(),
+        ModelSourceSnafu {
             source_value: value,
         }
-        .fail();
-    }
+    );
     Ok(HuggingFaceSource {
         repository: repository.to_owned(),
         revision: revision.to_owned(),

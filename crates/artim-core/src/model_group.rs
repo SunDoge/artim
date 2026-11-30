@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use snafu::Snafu;
+use snafu::{Snafu, ensure};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -61,43 +61,43 @@ pub enum Error {
 
 impl ModelGroup {
     pub fn validate(&self, id: &str) -> Result<(), Error> {
-        if id.trim().is_empty() {
-            return InvalidSnafu {
+        ensure!(
+            !id.trim().is_empty(),
+            InvalidSnafu {
                 id,
                 reason: "group ID is empty",
             }
-            .fail();
-        }
-        if self.mode.trim().is_empty() || self.runtime.name.trim().is_empty() {
-            return InvalidSnafu {
+        );
+        ensure!(
+            !self.mode.trim().is_empty() && !self.runtime.name.trim().is_empty(),
+            InvalidSnafu {
                 id,
                 reason: "mode and runtime name are required",
             }
-            .fail();
-        }
-        if self.members.is_empty() {
-            return InvalidSnafu {
+        );
+        ensure!(
+            !self.members.is_empty(),
+            InvalidSnafu {
                 id,
                 reason: "at least one member is required",
             }
-            .fail();
-        }
+        );
         let mut names = HashSet::new();
         for member in &self.members {
-            if !valid_member_name(&member.name) || !names.insert(member.name.as_str()) {
-                return InvalidSnafu {
+            ensure!(
+                valid_member_name(&member.name) && names.insert(member.name.as_str()),
+                InvalidSnafu {
                     id,
                     reason: "member names must be unique, portable lowercase directory names",
                 }
-                .fail();
-            }
-            if member.model_id.trim().is_empty() {
-                return InvalidSnafu {
+            );
+            ensure!(
+                !member.model_id.trim().is_empty(),
+                InvalidSnafu {
                     id,
                     reason: "member model IDs must be nonempty",
                 }
-                .fail();
-            }
+            );
         }
         Ok(())
     }

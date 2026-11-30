@@ -1,12 +1,32 @@
 use crate::{
-    ArtimResult, Error, ReadSnafu, api, close, handle, init_handle, input, nonempty, optional_text,
-    runtime, success, text,
+    ArtimResult, api, close, handle, init_handle, input, nonempty, optional_text, runtime, success,
+    text,
 };
 use artim_reader::{ArtimReader, DownloadEvent, ModelVersionFilter};
 use serde::Deserialize;
-use snafu::ResultExt;
+use snafu::{ResultExt, Snafu, ensure};
 use std::ffi::{CString, c_char, c_void};
 use tokio::runtime::Runtime;
+
+#[derive(Debug, Snafu)]
+pub(super) enum Error {
+    #[snafu(display("choose either version or min_version"))]
+    VersionFilter,
+    #[snafu(display("Artim reader: {source}"))]
+    Read { source: artim_reader::Error },
+}
+
+impl Error {
+    pub(super) fn status(&self) -> i32 {
+        match self {
+            Self::VersionFilter
+            | Self::Read {
+                source: artim_reader::Error::InvalidMinimumVersion { .. },
+            } => 1,
+            _ => 2,
+        }
+    }
+}
 
 pub struct Reader {
     runtime: Runtime,
@@ -108,9 +128,12 @@ pub unsafe extern "C" fn artim_reader_models(
             unsafe { optional_text(filter_json, "model filter") }?.unwrap_or("{}"),
             "model filter",
         )?;
+        ensure!(
+            filter.version.is_none() || filter.min_version.is_none(),
+            VersionFilterSnafu
+        );
         let version = match (filter.version, filter.min_version) {
-            (Some(_), Some(_)) => return Err(Error::VersionFilter),
-            (Some(version), None) => Some(ModelVersionFilter::Exact(
+            (Some(version), _) => Some(ModelVersionFilter::Exact(
                 nonempty(&version, "version")?.into(),
             )),
             (None, Some(min)) => Some(ModelVersionFilter::at_least(&min).context(ReadSnafu)?),
