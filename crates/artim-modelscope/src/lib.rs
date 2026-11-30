@@ -9,12 +9,12 @@
 use artim_core::{
     ArtifactFile, ArtifactSource, BlobRef, Model, ModelRecord, Snapshot,
     digest::{Algorithm, Digest as ContentHash, ParseDigestError},
-    registry::{FileRef, SnapshotReader},
+    registry::{FileRef, Head, SnapshotReader, snapshot_key},
     store::{Error as StoreError, LocalStore, ObjectStore, ReadStore, hash_reader},
 };
 use artim_writer::{
     BackendCapabilities, HeadUpdateCapability, PublicationReceipt, RegistryWriter,
-    SnapshotPublisher,
+    SnapshotPublisher, UploadEvent, UploadProgress,
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -345,31 +345,61 @@ impl ModelScopePublisher {
     /// Publish in `SingleWriter` mode. Immutable files are committed before
     /// the final commit that replaces the protocol-level `HEAD` pointer.
     pub async fn publish(&self, snapshot: &Snapshot) -> Result<ModelScopePublication> {
+        self.publish_with_progress(snapshot, &UploadProgress::default())
+            .await
+    }
+
+    pub async fn publish_with_progress(
+        &self,
+        snapshot: &Snapshot,
+        progress: &UploadProgress,
+    ) -> Result<ModelScopePublication> {
+        progress.emit(UploadEvent::Preparing);
         validate_repo_id(&self.repository_id)?;
         validate_prefix(&self.prefix)?;
         let client = build_client(Some(&self.token), self.proxy.as_deref())?;
-        let (head_bytes, mut keys) = RegistryWriter::open_local(&self.source_root)
-            .publication_files(snapshot)
-            .await
-            .context(WriterSnafu)?;
-        keys.push("HEAD".to_owned());
-        let files = keys
-            .iter()
-            .map(|key| publication_file(&self.source_root, &self.prefix, key))
-            .collect::<Result<Vec<_>>>()?;
         let branch = format!("refs/heads/{}", self.branch);
         let parent =
             resolve_revision(&client, &self.endpoint, &self.repository_id, &branch).await?;
         let existing = list_paths(&client, &self.endpoint, &self.repository_id, &parent).await?;
 
+        let head_path = format!("{}/HEAD", self.prefix);
+        let previous = if existing.contains(&head_path) {
+            let bytes = download(
+                &client,
+                &self.endpoint,
+                &self.repository_id,
+                &head_path,
+                &parent,
+            )
+            .await?;
+            let remote = Head::decode(&bytes).context(RegistrySnafu)?;
+            let key = snapshot_key(&remote.snapshot);
+            verify_file(
+                &client,
+                &self.endpoint,
+                &self.repository_id,
+                &parent,
+                &format!("{}/{key}", self.prefix),
+                &remote.snapshot,
+            )
+            .await?;
+            Some(remote)
+        } else {
+            None
+        };
+        let (head_bytes, keys) = RegistryWriter::open_local(&self.source_root)
+            .publication_files_since(snapshot, previous.as_ref())
+            .await
+            .context(WriterSnafu)?;
+
         let mut pending = Vec::new();
-        let mut head = None;
-        for file in files {
-            if file.remote_path == format!("{}/HEAD", self.prefix) {
-                head = Some(file);
-            } else if !existing.contains(&file.remote_path) {
+        for key in &keys {
+            let file = publication_file(&self.source_root, &self.prefix, key)?;
+            if !existing.contains(&file.remote_path) {
                 pending.push(file);
             } else {
+                progress.emit(UploadEvent::Verifying);
                 verify_files(
                     &client,
                     &self.endpoint,
@@ -386,9 +416,11 @@ impl ModelScopePublisher {
             let mut operations = Vec::with_capacity(batch.len());
             for file in batch {
                 operations.push(
-                    prepare_operation(&client, &self.endpoint, &self.repository_id, file).await?,
+                    prepare_operation(&client, &self.endpoint, &self.repository_id, file, progress)
+                        .await?,
                 );
             }
+            progress.emit(UploadEvent::CommittingFiles);
             last_commit = Some(
                 create_commit(
                     &client,
@@ -406,6 +438,7 @@ impl ModelScopePublisher {
         }
 
         if let Some(commit) = last_commit.as_deref() {
+            progress.emit(UploadEvent::Verifying);
             verify_files(
                 &client,
                 &self.endpoint,
@@ -416,32 +449,36 @@ impl ModelScopePublisher {
             .await?;
         }
 
-        let head = head.context(MissingHeadSnafu {
-            path: self.source_root.join("HEAD"),
-        })?;
-        let head_operation = inline_operation(&head.remote_path, &head_bytes);
-        let commit_id = create_commit(
-            &client,
-            &self.endpoint,
-            &self.repository_id,
-            &self.branch,
-            vec![head_operation],
-            &format!(
-                "Publish Artim snapshot {} (sequence {})",
-                snapshot.snapshot_id, snapshot.sequence
-            ),
-        )
-        .await?;
-        verify_file(
-            &client,
-            &self.endpoint,
-            &self.repository_id,
-            &commit_id,
-            &head.remote_path,
-            &FileRef::new(&head_bytes),
-        )
-        .await?;
+        let commit_id = if keys.is_empty() {
+            parent
+        } else {
+            progress.emit(UploadEvent::PublishingHead);
+            let head_operation = inline_operation(&head_path, &head_bytes);
+            let commit_id = create_commit(
+                &client,
+                &self.endpoint,
+                &self.repository_id,
+                &self.branch,
+                vec![head_operation],
+                &format!(
+                    "Publish Artim snapshot {} (sequence {})",
+                    snapshot.snapshot_id, snapshot.sequence
+                ),
+            )
+            .await?;
+            verify_file(
+                &client,
+                &self.endpoint,
+                &self.repository_id,
+                &commit_id,
+                &head_path,
+                &FileRef::new(&head_bytes),
+            )
+            .await?;
+            commit_id
+        };
 
+        progress.emit(UploadEvent::Complete);
         Ok(ModelScopePublication {
             repository_id: self.repository_id.clone(),
             commit_id,
@@ -701,6 +738,7 @@ async fn prepare_operation<'a>(
     endpoint: &str,
     repository_id: &str,
     file: &'a PublicationFile,
+    progress: &UploadProgress,
 ) -> Result<CommitAction<'a>> {
     let path = &file.remote_path;
     let size = tokio::fs::metadata(&file.local_path)
@@ -719,7 +757,8 @@ async fn prepare_operation<'a>(
             repository_id,
             &oid,
             reference.size,
-            &file.local_path,
+            file,
+            progress,
         )
         .await?;
         Ok(CommitAction {
@@ -762,7 +801,8 @@ async fn upload_lfs(
     repository_id: &str,
     oid: &str,
     size: u64,
-    path: &Path,
+    file: &PublicationFile,
+    progress: &UploadProgress,
 ) -> Result<()> {
     let url = format!("{endpoint}/api/v1/repos/models/{repository_id}/info/lfs/objects/batch");
     let response = client
@@ -802,14 +842,33 @@ async fn upload_lfs(
         .pointer("/actions/upload/href")
         .and_then(Value::as_str);
     if let Some(upload_url) = upload_url {
-        let file = tokio::fs::File::open(path).await.context(IoSnafu {
-            operation: "opening ModelScope LFS upload source",
-            path,
-        })?;
+        let input = tokio::fs::File::open(&file.local_path)
+            .await
+            .context(IoSnafu {
+                operation: "opening ModelScope LFS upload source",
+                path: &file.local_path,
+            })?;
+        let path = file.remote_path.clone();
+        let progress = progress.clone();
+        let mut completed = 0;
+        progress.emit(UploadEvent::Bytes {
+            path: Some(&path),
+            completed,
+            total: size,
+        });
+        let stream = ReaderStream::new(input).map_ok(move |chunk| {
+            completed += chunk.len() as u64;
+            progress.emit(UploadEvent::Bytes {
+                path: Some(&path),
+                completed,
+                total: size,
+            });
+            chunk
+        });
         let response = client
             .put(upload_url)
             .header(reqwest::header::CONTENT_LENGTH, size)
-            .body(reqwest::Body::wrap_stream(ReaderStream::new(file)))
+            .body(reqwest::Body::wrap_stream(stream))
             .send()
             .await
             .context(HttpSnafu {

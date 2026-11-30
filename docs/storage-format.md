@@ -24,6 +24,10 @@ the same snapshot preserves that timestamp. Immutable references use tagged
 A single writer stages model records and groups, materializes the next catalogs,
 writes and verifies referenced files, then replaces `HEAD`. Readers open one
 snapshot at a time. An older snapshot ID resolves through the verified parent chain.
+An incremental export checks that the destination HEAD identifies an ancestor.
+It copies and verifies the immutable files added after that snapshot, including
+any intermediate snapshots, before advancing the destination HEAD. Files in the
+published baseline are reused by digest under the immutable storage contract.
 Registries using the earlier binary format can be rebuilt from their source manifests.
 
 ## Catalogs

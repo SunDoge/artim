@@ -1,13 +1,13 @@
 use artim_core::{
     ArtifactFile, ArtifactSource, BlobRef, LicenseDocument, Model, ModelRecord, Snapshot,
     digest::{Algorithm, Digest as ContentHash, ParseDigestError, blake3, sha256},
-    registry::Head,
     registry::SnapshotReader,
+    registry::{FileRef, Head, snapshot_key},
     store::{ByteReader, Error as StoreError, LocalStore, ObjectStore, ReadStore, hash_reader},
 };
 use artim_writer::{
     BackendCapabilities, HeadUpdateCapability, PublicationReceipt, RegistryWriter,
-    SnapshotPublisher, sync_store,
+    SnapshotPublisher, UploadEvent, UploadProgress, sync_store,
 };
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
@@ -93,11 +93,6 @@ pub enum Error {
         remote_sequence: u64,
         local_sequence: u64,
     },
-    #[snafu(display("failed to decode remote {kind}"))]
-    Decode {
-        source: serde_json::Error,
-        kind: &'static str,
-    },
     #[snafu(display("downloaded {path:?} has size {actual}, expected {expected}"))]
     SizeMismatch {
         path: String,
@@ -179,6 +174,36 @@ pub struct HuggingFacePublication {
     pub branch: String,
     pub snapshot_id: String,
     pub sequence: u64,
+}
+
+struct HubUploadProgress(UploadProgress);
+
+impl hf_hub::progress::ProgressHandler for HubUploadProgress {
+    fn on_progress(&self, event: &hf_hub::progress::ProgressEvent) {
+        use hf_hub::progress::{ProgressEvent, UploadEvent as HubEvent};
+        match event {
+            ProgressEvent::Upload(HubEvent::Start { total_bytes, .. }) => {
+                self.0.emit(UploadEvent::Bytes {
+                    path: None,
+                    completed: 0,
+                    total: *total_bytes,
+                })
+            }
+            ProgressEvent::Upload(HubEvent::Progress {
+                bytes_completed,
+                total_bytes,
+                ..
+            }) => self.0.emit(UploadEvent::Bytes {
+                path: None,
+                completed: *bytes_completed,
+                total: *total_bytes,
+            }),
+            ProgressEvent::Upload(HubEvent::Committing) => {
+                self.0.emit(UploadEvent::CommittingFiles)
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct HuggingFacePublisher {
@@ -353,19 +378,19 @@ impl HuggingFacePublisher {
         snapshot: &Snapshot,
         expected_parent: Option<&str>,
     ) -> Result<HuggingFacePublication> {
+        self.publish_with_progress(snapshot, expected_parent, &UploadProgress::default())
+            .await
+    }
+
+    pub async fn publish_with_progress(
+        &self,
+        snapshot: &Snapshot,
+        expected_parent: Option<&str>,
+        progress: &UploadProgress,
+    ) -> Result<HuggingFacePublication> {
+        progress.emit(UploadEvent::Preparing);
         validate_prefix(&self.prefix)?;
         let (owner, name) = split_repo_id(&self.repository_id)?;
-        let (head_bytes, keys) = RegistryWriter::open_local(&self.source_root)
-            .publication_files(snapshot)
-            .await
-            .context(WriterSnafu)?;
-        let files = keys
-            .into_iter()
-            .map(|key| PublicationFile {
-                local_path: self.source_root.join(&key),
-                remote_path: format!("{}/{key}", self.prefix),
-            })
-            .collect::<Vec<_>>();
         let client = self.client()?;
         let repository = client.model(owner, name);
         let info = repository
@@ -395,27 +420,39 @@ impl HuggingFacePublisher {
             .fail();
         }
         let head_path = format!("{}/HEAD", self.prefix);
-        let already_published = if existing.contains(&head_path) {
-            let remote = download(&repository, &head_path, &parent).await?;
-            if remote == head_bytes {
-                true
-            } else {
-                let remote = serde_json::from_slice::<Head>(&remote).context(DecodeSnafu {
-                    kind: "existing remote HEAD",
-                })?;
-                ensure!(
-                    remote.sequence < snapshot.sequence,
-                    StaleSnapshotSnafu {
-                        commit: parent,
-                        remote_sequence: remote.sequence,
-                        local_sequence: snapshot.sequence,
-                    }
-                );
-                false
+        let previous = if existing.contains(&head_path) {
+            let bytes = download(&repository, &head_path, &parent).await?;
+            let remote = Head::decode(&bytes).context(RegistrySnafu)?;
+            ensure!(
+                remote.sequence < snapshot.sequence || remote.snapshot_id == snapshot.snapshot_id,
+                StaleSnapshotSnafu {
+                    commit: parent,
+                    remote_sequence: remote.sequence,
+                    local_sequence: snapshot.sequence,
+                }
+            );
+            let key = snapshot_key(&remote.snapshot);
+            let bytes = download(&repository, &format!("{}/{key}", self.prefix), &parent).await?;
+            if FileRef::new(&bytes) != remote.snapshot {
+                return Err(artim_core::registry::Error::DigestMismatch { key })
+                    .context(RegistrySnafu);
             }
+            Some(remote)
         } else {
-            false
+            None
         };
+        let (head_bytes, keys) = RegistryWriter::open_local(&self.source_root)
+            .publication_files_since(snapshot, previous.as_ref())
+            .await
+            .context(WriterSnafu)?;
+        let already_published = keys.is_empty();
+        let files = keys
+            .into_iter()
+            .map(|key| PublicationFile {
+                local_path: self.source_root.join(&key),
+                remote_path: format!("{}/{key}", self.prefix),
+            })
+            .collect::<Vec<_>>();
         let mut pending = Vec::new();
         let mut reused = Vec::new();
         for file in &files {
@@ -440,7 +477,10 @@ impl HuggingFacePublisher {
             pending.push(file.clone());
         }
 
-        verify_files(&repository, &reused, &parent).await?;
+        if !reused.is_empty() {
+            progress.emit(UploadEvent::Verifying);
+            verify_files(&repository, &reused, &parent).await?;
+        }
         let verified_parent = if pending.is_empty() {
             parent
         } else {
@@ -450,18 +490,25 @@ impl HuggingFacePublisher {
                 .commit_message(format!("Prepare Artim snapshot {}", snapshot.snapshot_id))
                 .revision(self.branch.clone())
                 .parent_commit(parent)
+                .maybe_progress(
+                    progress
+                        .is_enabled()
+                        .then(|| HubUploadProgress(progress.clone())),
+                )
                 .send()
                 .await
                 .context(HubSnafu {
                     operation: "preparing immutable registry files",
                 })?;
             let preparation_oid = preparation.commit_oid.context(MissingCommitOidSnafu)?;
+            progress.emit(UploadEvent::Verifying);
             verify_files(&repository, &pending, &preparation_oid).await?;
             preparation_oid
         };
         let commit_oid = if already_published {
             verified_parent
         } else {
+            progress.emit(UploadEvent::PublishingHead);
             let commit = repository
                 .create_commit()
                 .operations(vec![CommitOperation::Add {
@@ -482,6 +529,7 @@ impl HuggingFacePublisher {
             commit.commit_oid.context(MissingCommitOidSnafu)?
         };
 
+        progress.emit(UploadEvent::Complete);
         Ok(HuggingFacePublication {
             repository_id: self.repository_id.clone(),
             commit_oid,

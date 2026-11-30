@@ -4,7 +4,7 @@ use artim_huggingface::{
     HuggingFaceCheckout, HuggingFaceModelImportSpec, HuggingFaceModelImporter, HuggingFacePublisher,
 };
 use artim_modelscope::{ModelScopeCheckout, ModelScopePublisher, ModelScopeReadStore};
-use artim_writer::RegistryWriter;
+use artim_writer::{RegistryWriter, UploadEvent, UploadProgress};
 
 use artim_reader::{ArtimReader, DownloadEvent, ModelVersion, ModelVersionFilter, ReaderBuilder};
 use schemars::JsonSchema;
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, Snafu, ensure};
 use std::{
     collections::HashMap,
-    io::Write,
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -40,7 +40,7 @@ enum Command {
     #[cfg(feature = "s3")]
     PublishS3(PublishS3),
     SyncHf(SyncHf),
-    SyncModelscope(SyncModelscope),
+    SyncMs(SyncMs),
     Status(Status),
     Inspect(Inspect),
     #[cfg(feature = "sql")]
@@ -199,16 +199,16 @@ struct Publish {
     hf_file: Vec<String>,
     /// Also publish the resulting snapshot to this ModelScope model repository (owner/name)
     #[usage(long)]
-    modelscope_repo: Option<String>,
+    ms_repo: Option<String>,
     /// ModelScope branch used as the publication pointer
     #[usage(long, default = "master")]
-    modelscope_branch: String,
+    ms_branch: String,
     /// Directory prefix inside the ModelScope repository
     #[usage(long, default = "refnix")]
-    modelscope_prefix: String,
+    ms_prefix: String,
     /// HTTP(S) proxy URL used for ModelScope API traffic
     #[usage(long)]
-    modelscope_proxy: Option<String>,
+    ms_proxy: Option<String>,
 }
 /// Publish the registry to an S3 bucket/prefix using one external writer
 #[cfg(feature = "s3")]
@@ -233,7 +233,7 @@ struct SyncHf {
 }
 /// Open a commit-pinned ModelScope registry with an on-demand local cache
 #[derive(Debug, Args)]
-struct SyncModelscope {
+struct SyncMs {
     repository: String,
     destination: PathBuf,
     #[usage(long, default = "master")]
@@ -541,7 +541,7 @@ enum Error {
     MissingHuggingFaceToken { source: std::env::VarError },
     #[snafu(display("ModelScope operation failed: {source}"))]
     ModelScope { source: artim_modelscope::Error },
-    #[snafu(display("MODELSCOPE_API_TOKEN must be set when --modelscope-repo is used"))]
+    #[snafu(display("MODELSCOPE_API_TOKEN must be set to publish to ModelScope"))]
     MissingModelScopeToken { source: std::env::VarError },
     #[snafu(display("I/O error while reading {}", path.display()))]
     Read {
@@ -960,7 +960,11 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                     publisher = publisher.repository_file(local, remote);
                 }
                 let publication = publisher
-                    .publish(&snapshot, command.hf_expected_parent.as_deref())
+                    .publish_with_progress(
+                        &snapshot,
+                        command.hf_expected_parent.as_deref(),
+                        &terminal_upload_progress("Hugging Face"),
+                    )
                     .await
                     .context(HuggingFaceSnafu)?;
                 println!(
@@ -968,17 +972,17 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                     publication.commit_oid, publication.branch, publication.repository_id
                 );
             }
-            if let Some(repository_id) = command.modelscope_repo {
+            if let Some(repository_id) = command.ms_repo {
                 let token =
                     std::env::var("MODELSCOPE_API_TOKEN").context(MissingModelScopeTokenSnafu)?;
                 let mut publisher = ModelScopePublisher::new(&registry_root, repository_id, token)
-                    .branch(command.modelscope_branch)
-                    .prefix(command.modelscope_prefix);
-                if let Some(proxy) = command.modelscope_proxy {
+                    .branch(command.ms_branch)
+                    .prefix(command.ms_prefix);
+                if let Some(proxy) = command.ms_proxy {
                     publisher = publisher.proxy(proxy);
                 }
                 let publication = publisher
-                    .publish(&snapshot)
+                    .publish_with_progress(&snapshot, &terminal_upload_progress("ModelScope"))
                     .await
                     .context(ModelScopeSnafu)?;
                 println!(
@@ -992,7 +996,7 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
             let target = artim_core::s3::S3Store::from_env(&command.target).context(S3Snafu)?;
             let snapshot = writer.publish().await.context(WriterSnafu)?;
             writer
-                .export_to(&snapshot, &target)
+                .export_to_with_progress(&snapshot, &target, &terminal_upload_progress("S3"))
                 .await
                 .context(WriterSnafu)?;
             println!(
@@ -1026,7 +1030,7 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                 result.commit_oid
             );
         }
-        Command::SyncModelscope(command) => {
+        Command::SyncMs(command) => {
             let token = std::env::var("MODELSCOPE_API_TOKEN").ok();
             let mut checkout =
                 ModelScopeCheckout::new(&command.destination, command.repository, token)
@@ -1717,6 +1721,90 @@ fn safe_path_component(value: &str) -> String {
     }
 }
 
+fn terminal_upload_progress(backend: &'static str) -> UploadProgress {
+    if !std::io::stderr().is_terminal()
+        || std::env::var_os("TERM").is_some_and(|term| term == "dumb")
+    {
+        return UploadProgress::default();
+    }
+    let line = Mutex::new(UploadLine::default());
+    UploadProgress::new(move |event| {
+        let Ok(mut line) = line.lock() else {
+            return;
+        };
+        let status = match event {
+            UploadEvent::Preparing => "preparing upload".into(),
+            UploadEvent::Bytes {
+                path,
+                completed,
+                total,
+            } if total > 0 => {
+                let percent = completed.min(total).saturating_mul(100) / total;
+                if line.last_percent == Some(percent) && line.last_path.as_deref() == path {
+                    return;
+                }
+                line.last_percent = Some(percent);
+                if line.last_path.as_deref() != path {
+                    line.last_path = path.map(str::to_owned);
+                }
+                let filled = (percent / 5) as usize;
+                let file = path.map_or_else(String::new, |path| {
+                    let name: String = path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .take(12)
+                        .collect();
+                    format!(" {name}")
+                });
+                format!(
+                    "[{}{}] {percent:>3}%{file}",
+                    "#".repeat(filled),
+                    "-".repeat(20 - filled)
+                )
+            }
+            UploadEvent::Bytes { .. } => return,
+            UploadEvent::CommittingFiles => "committing uploaded files".into(),
+            UploadEvent::Verifying => "verifying files".into(),
+            UploadEvent::PublishingHead => "publishing HEAD".into(),
+            UploadEvent::Complete => {
+                line.clear();
+                return;
+            }
+        };
+        if line.status != status {
+            let _ = write!(std::io::stderr(), "\r\x1b[2K{backend}: {status}");
+            line.status = status;
+        }
+    })
+}
+
+#[derive(Default)]
+struct UploadLine {
+    status: String,
+    last_percent: Option<u64>,
+    last_path: Option<String>,
+}
+
+impl UploadLine {
+    fn clear(&mut self) {
+        if !self.status.is_empty() {
+            let _ = write!(std::io::stderr(), "\r\x1b[2K");
+            self.status.clear();
+        }
+        self.last_percent = None;
+        self.last_path = None;
+    }
+}
+
+impl Drop for UploadLine {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 fn download_progress_callback() -> impl Fn(&DownloadEvent) + Send + Sync + 'static {
     let reported = Arc::new(Mutex::new(HashMap::<(String, String), u64>::new()));
     move |event| match event {
@@ -1764,6 +1852,44 @@ fn download_progress_callback() -> impl Fn(&DownloadEvent) + Send + Sync + 'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modelscope_cli_uses_ms_names() {
+        let args = [
+            "publish",
+            "--ms-repo=owner/model",
+            "--ms-branch=dev",
+            "--ms-prefix=registry",
+            "--ms-proxy=http://127.0.0.1:7890",
+        ]
+        .map(std::ffi::OsStr::new);
+        let Command::Publish(command) = App::parse_from(&args).unwrap().command else {
+            panic!("expected publish command");
+        };
+        assert_eq!(command.ms_repo.as_deref(), Some("owner/model"));
+        assert_eq!(command.ms_branch, "dev");
+        assert_eq!(command.ms_prefix, "registry");
+        assert_eq!(command.ms_proxy.as_deref(), Some("http://127.0.0.1:7890"));
+
+        let args = ["sync-ms", "owner/model", "./registry"].map(std::ffi::OsStr::new);
+        let Command::SyncMs(command) = App::parse_from(&args).unwrap().command else {
+            panic!("expected ModelScope sync command");
+        };
+        assert_eq!(command.repository, "owner/model");
+        assert_eq!(command.destination, Path::new("./registry"));
+
+        for flag in [
+            "--modelscope-repo",
+            "--modelscope-branch",
+            "--modelscope-prefix",
+            "--modelscope-proxy",
+        ] {
+            let args = ["publish", flag, "value"].map(std::ffi::OsStr::new);
+            assert!(App::parse_from(&args).is_err());
+        }
+        let args = ["sync-modelscope", "owner/model", "./registry"].map(std::ffi::OsStr::new);
+        assert!(App::parse_from(&args).is_err());
+    }
 
     #[test]
     fn parses_hugging_face_source_with_default_revision() {

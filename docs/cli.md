@@ -23,6 +23,10 @@ Use `--snapshot <id>` to select an older snapshot through the verified parent ch
 
 The CLI reports progress in 5% increments and uses the reader's resumable `.refnix-part` files.
 
+Remote publication shows upload progress on terminal stderr. Hugging Face reports
+logical bytes processed for a commit, while ModelScope LFS and S3 show per-file
+progress. Verification and the final `HEAD` update have their own status messages.
+
 ## SQL model catalog
 
 Each snapshot points to content-addressed JSONL catalogs. The SQL interface exposes two tables. `models` contains

@@ -39,11 +39,11 @@ Publish through ModelScope's native commit and LFS APIs (the CLI reads
 cargo run -p artim-cli -- \
   --registry ./registry \
   publish \
-  --modelscope-repo owner/repository \
-  --modelscope-proxy http://127.0.0.1:7890
+  --ms-repo owner/repository \
+  --ms-proxy http://127.0.0.1:7890
 
 cargo run -p artim-cli -- \
-  sync-modelscope owner/repository ./modelscope-reader \
+  sync-ms owner/repository ./modelscope-reader \
   --proxy http://127.0.0.1:7890
 ```
 

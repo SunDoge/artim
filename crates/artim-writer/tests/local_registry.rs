@@ -5,7 +5,7 @@ use artim_core::{
     },
     store::Error as StoreError,
 };
-use artim_writer::{Error, RegistryWriter};
+use artim_writer::{Error, RegistryWriter, UploadEvent, UploadProgress};
 use async_trait::async_trait;
 use std::sync::Arc;
 
@@ -191,11 +191,15 @@ async fn binary_head_reports_a_rebuild_requirement() {
 struct FailingTarget {
     local: LocalStore,
     key: String,
+    fail_reads: bool,
 }
 
 #[async_trait]
 impl ReadStore for FailingTarget {
     async fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
+        if self.fail_reads {
+            self.check(key)?;
+        }
         self.local.get(key).await
     }
     async fn exists(&self, key: &str) -> Result<bool, StoreError> {
@@ -254,6 +258,7 @@ async fn interrupted_export_keeps_previous_head_and_can_resume() {
         let failed = FailingTarget {
             key,
             local: target.clone(),
+            fail_reads: false,
         };
         assert!(source.export_to(&latest, &failed).await.is_err());
         assert_eq!(target.get("HEAD").await.unwrap(), head);
@@ -262,6 +267,162 @@ async fn interrupted_export_keeps_previous_head_and_can_resume() {
     assert!(first_reader.get("model:two").await.unwrap().is_none());
     let current = SnapshotReader::open_store(Arc::new(target)).await.unwrap();
     assert!(current.get("model:two").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn export_reuses_published_blobs_and_copies_intermediate_snapshots() {
+    let directory = tempfile::tempdir().unwrap();
+    let source_root = directory.path().join("source");
+    let source = RegistryWriter::init(&source_root).await.unwrap();
+    let target = LocalStore::new(directory.path().join("target"));
+
+    let blob = source
+        .store_blob(b"already published weights")
+        .await
+        .unwrap();
+    let blob_key = blob.uris[0].clone();
+    let mut original = model("model:original");
+    original.model.files.push(ArtifactFile {
+        path: "weights.bin".into(),
+        blob,
+        ..Default::default()
+    });
+    source.stage_model(original).await.unwrap();
+    let first = source.publish().await.unwrap();
+    source.export_to(&first, &target).await.unwrap();
+
+    source
+        .stage_model(model("model:intermediate"))
+        .await
+        .unwrap();
+    let intermediate = source.publish().await.unwrap();
+    source.stage_model(model("model:latest")).await.unwrap();
+    let latest = source.publish().await.unwrap();
+
+    let (previous, _, _) = read_head(&target).await.unwrap();
+    let (_, keys) = source
+        .publication_files_since(&latest, Some(&previous))
+        .await
+        .unwrap();
+    assert!(!keys.contains(&blob_key));
+    assert!(!keys.contains(&catalog_key(
+        CatalogTable::ModelFiles,
+        &first.model_files_catalog
+    )));
+    assert!(keys.contains(&catalog_key(
+        CatalogTable::Models,
+        &intermediate.model_catalog
+    )));
+
+    let target_with_blocked_blob = FailingTarget {
+        key: blob_key,
+        local: target.clone(),
+        fail_reads: true,
+    };
+    source
+        .export_to(&latest, &target_with_blocked_blob)
+        .await
+        .unwrap();
+    let reader = SnapshotReader::open_store_at(Arc::new(target.clone()), &intermediate.snapshot_id)
+        .await
+        .unwrap();
+    assert!(reader.get("model:intermediate").await.unwrap().is_some());
+    assert!(reader.get("model:latest").await.unwrap().is_none());
+
+    let target_with_blocked_head_write = FailingTarget {
+        key: "HEAD".into(),
+        local: target,
+        fail_reads: false,
+    };
+    source
+        .export_to(&latest, &target_with_blocked_head_write)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn export_rejects_a_destination_outside_source_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = RegistryWriter::init(directory.path().join("source"))
+        .await
+        .unwrap();
+    let target_root = directory.path().join("target");
+    let target_writer = RegistryWriter::init(&target_root).await.unwrap();
+    let target = LocalStore::new(&target_root);
+    target_writer.publish().await.unwrap();
+    let previous_head = target.get("HEAD").await.unwrap();
+
+    source.publish().await.unwrap();
+    source.stage_model(model("model:new")).await.unwrap();
+    let latest = source.publish().await.unwrap();
+    assert!(matches!(
+        source.export_to(&latest, &target).await,
+        Err(Error::DivergedHistory)
+    ));
+    assert_eq!(target.get("HEAD").await.unwrap(), previous_head);
+}
+
+#[tokio::test]
+async fn export_reports_progress_and_completes_only_after_head_is_written() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = RegistryWriter::init(directory.path().join("source"))
+        .await
+        .unwrap();
+    let mut record = model("model:weights");
+    let bytes = b"managed weights";
+    let blob = source.store_blob(bytes).await.unwrap();
+    let key = blob.uris[0].clone();
+    record.model.files.push(ArtifactFile {
+        path: "weights.bin".into(),
+        blob,
+        ..Default::default()
+    });
+    source.stage_model(record).await.unwrap();
+    let snapshot = source.publish().await.unwrap();
+    let (sender, events) = std::sync::mpsc::channel();
+    let progress = UploadProgress::new(move |event| {
+        let step = match event {
+            UploadEvent::Preparing => "preparing",
+            UploadEvent::Bytes {
+                path,
+                completed,
+                total,
+            } => {
+                assert_eq!(path, Some(key.as_str()));
+                assert_eq!(total, bytes.len() as u64);
+                if completed != total {
+                    return;
+                }
+                "transferred"
+            }
+            UploadEvent::Verifying => "verifying",
+            UploadEvent::PublishingHead => "head",
+            UploadEvent::Complete => "complete",
+            UploadEvent::CommittingFiles => unreachable!(),
+        };
+        sender.send(step).unwrap();
+    });
+    let target = LocalStore::new(directory.path().join("target"));
+    let interrupted = FailingTarget {
+        local: target.clone(),
+        key: "HEAD".into(),
+        fail_reads: false,
+    };
+    assert!(
+        source
+            .export_to_with_progress(&snapshot, &interrupted, &progress)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        ["preparing", "transferred", "verifying", "head"]
+    );
+    source
+        .export_to_with_progress(&snapshot, &target, &progress)
+        .await
+        .unwrap();
+    assert_eq!(events.try_iter().last(), Some("complete"));
 }
 
 #[tokio::test]

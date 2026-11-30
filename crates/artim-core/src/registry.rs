@@ -49,6 +49,18 @@ pub struct Head {
 
 impl Head {
     #[doc(hidden)]
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let head: Self = serde_json::from_slice(bytes).context(HeadFormatSnafu)?;
+        ensure!(
+            head.format == FORMAT,
+            UnsupportedFormatSnafu {
+                format: head.format
+            }
+        );
+        Ok(head)
+    }
+
+    #[doc(hidden)]
     pub fn new(snapshot: &Snapshot, reference: FileRef) -> Self {
         Self {
             format: FORMAT,
@@ -196,13 +208,7 @@ pub async fn read_head(store: &dyn ReadStore) -> Result<(Head, Snapshot, Vec<u8>
         NoSnapshotSnafu
     );
     let bytes = store.get(HEAD).await.context(StoreSnafu)?;
-    let head: Head = serde_json::from_slice(&bytes).context(HeadFormatSnafu)?;
-    ensure!(
-        head.format == FORMAT,
-        UnsupportedFormatSnafu {
-            format: head.format,
-        }
-    );
+    let head = Head::decode(&bytes)?;
     let snapshot = load_snapshot(store, &head.snapshot, head.sequence).await?;
     ensure!(
         snapshot.snapshot_id == head.snapshot_id,

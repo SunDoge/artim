@@ -1,3 +1,4 @@
+use crate::{UploadEvent, UploadProgress};
 use artim_core::{
     Algorithm, BlobRef, LocalStore, ModelRecord, ObjectStore, ReadStore, Snapshot, SnapshotReader,
     blake3,
@@ -13,9 +14,11 @@ use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
 };
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -325,7 +328,7 @@ impl RegistryWriter {
             sequence: current
                 .as_ref()
                 .map_or(1, |(_, snapshot, _)| snapshot.sequence + 1),
-            parent: current.map(|(head, _, _)| head.snapshot),
+            parent: current.as_ref().map(|(head, _, _)| head.snapshot.clone()),
             model_catalog: self.save_catalog(CatalogTable::Models, &model_rows).await?,
             model_files_catalog: self
                 .save_catalog(CatalogTable::ModelFiles, &file_rows)
@@ -340,7 +343,9 @@ impl RegistryWriter {
             .await
             .context(StoreSnafu)?;
         let head = Head::new(&snapshot, reference);
-        collect_publication_files(&self.store, &head).await?;
+        let previous = current.as_ref().map(|(head, _, _)| head);
+        let files = publication_delta(&self.store, &head, previous).await?;
+        verify_publication_files(&self.store, &files).await?;
         self.store
             .put_mutable(HEAD, &serialize(HEAD, &head)?)
             .await
@@ -360,6 +365,15 @@ impl RegistryWriter {
 
     /// Return the exact HEAD bytes and verified history keys for a remote publisher.
     pub async fn publication_files(&self, expected: &Snapshot) -> Result<(Vec<u8>, Vec<String>)> {
+        self.publication_files_since(expected, None).await
+    }
+
+    /// Verify and return files added since the destination's published HEAD.
+    pub async fn publication_files_since(
+        &self,
+        expected: &Snapshot,
+        previous: Option<&Head>,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
         let (head, snapshot, head_bytes) = read_head(&self.store).await?;
         ensure!(
             &snapshot == expected,
@@ -367,15 +381,23 @@ impl RegistryWriter {
                 id: &expected.snapshot_id,
             }
         );
-        let keys = collect_publication_files(&self.store, &head)
-            .await?
-            .into_keys()
-            .collect();
-        Ok((head_bytes, keys))
+        let files = publication_delta(&self.store, &head, previous).await?;
+        verify_publication_files(&self.store, &files).await?;
+        Ok((head_bytes, files.into_keys().collect()))
     }
 
     /// Copy the expected current snapshot and its history to another store.
     pub async fn export_to(&self, expected: &Snapshot, target: &dyn ObjectStore) -> Result<()> {
+        self.export_to_with_progress(expected, target, &UploadProgress::default())
+            .await
+    }
+
+    pub async fn export_to_with_progress(
+        &self,
+        expected: &Snapshot,
+        target: &dyn ObjectStore,
+        progress: &UploadProgress,
+    ) -> Result<()> {
         let (_, snapshot, _) = read_head(&self.store).await?;
         ensure!(
             &snapshot == expected,
@@ -383,7 +405,7 @@ impl RegistryWriter {
                 id: &expected.snapshot_id,
             }
         );
-        sync_store(&self.store, target).await?;
+        sync_store_with_progress(&self.store, target, progress).await?;
         Ok(())
     }
 }
@@ -399,22 +421,41 @@ fn blob_reference(reference: FileRef) -> BlobRef {
 
 /// Copy a verified publish history. Install HEAD only after every file has been read back.
 pub async fn sync_store(source: &dyn ReadStore, target: &dyn ObjectStore) -> Result<Snapshot> {
+    sync_store_with_progress(source, target, &UploadProgress::default()).await
+}
+
+async fn sync_store_with_progress(
+    source: &dyn ReadStore,
+    target: &dyn ObjectStore,
+    progress: &UploadProgress,
+) -> Result<Snapshot> {
+    progress.emit(UploadEvent::Preparing);
     let (head, snapshot, head_bytes) = read_head(source).await?;
-    let files = collect_publication_files(source, &head).await?;
-    if target.exists(HEAD).await.context(StoreSnafu)? {
-        let (previous, _, _) = read_head(target).await?;
-        ensure!(
-            files.contains_key(&snapshot_key(&previous.snapshot)),
-            DivergedHistorySnafu
-        );
+    let previous = if target.exists(HEAD).await.context(StoreSnafu)? {
+        Some(read_head(target).await?.0)
+    } else {
+        None
+    };
+    let files = publication_delta(source, &head, previous.as_ref()).await?;
+    if previous.as_ref() == Some(&head) {
+        progress.emit(UploadEvent::Complete);
+        return Ok(snapshot);
     }
     for (key, reference) in files {
         if key.starts_with("blobs/") {
             let mut reader = source.open(&key).await.context(StoreSnafu)?;
+            let mut tracked = UploadReader {
+                reader: reader.as_mut(),
+                key: &key,
+                total: reference.size,
+                completed: 0,
+                progress,
+            };
             target
-                .put_immutable_stream(&key, &mut reader, &reference)
+                .put_immutable_stream(&key, &mut tracked, &reference)
                 .await
                 .context(StoreSnafu)?;
+            progress.emit(UploadEvent::Verifying);
             verify_blob(target, &key, &reference).await?;
         } else {
             let bytes = load_verified(source, &key, &reference).await?;
@@ -425,33 +466,77 @@ pub async fn sync_store(source: &dyn ReadStore, target: &dyn ObjectStore) -> Res
             load_verified(target, &key, &reference).await?;
         }
     }
+    progress.emit(UploadEvent::PublishingHead);
     target
         .put_mutable(HEAD, &head_bytes)
         .await
         .context(StoreSnafu)?;
+    progress.emit(UploadEvent::Complete);
     Ok(snapshot)
 }
 
-async fn collect_publication_files(
+struct UploadReader<'a> {
+    reader: &'a mut ByteReader<'static>,
+    key: &'a str,
+    total: u64,
+    completed: u64,
+    progress: &'a UploadProgress,
+}
+
+impl AsyncRead for UploadReader<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buffer.filled().len();
+        let result = Pin::new(&mut *self.reader).poll_read(cx, buffer);
+        let read = buffer.filled().len() - before;
+        if matches!(result, Poll::Ready(Ok(()))) && read > 0 {
+            self.completed += read as u64;
+            self.progress.emit(UploadEvent::Bytes {
+                path: Some(self.key),
+                completed: self.completed,
+                total: self.total,
+            });
+        }
+        result
+    }
+}
+
+async fn publication_delta(
     store: &dyn ReadStore,
     head: &Head,
+    previous: Option<&Head>,
 ) -> Result<BTreeMap<String, FileRef>> {
     let mut files = BTreeMap::new();
     let mut reference = head.snapshot.clone();
     let mut sequence = head.sequence;
     loop {
+        if let Some(previous) = previous {
+            ensure!(sequence >= previous.sequence, DivergedHistorySnafu);
+            if sequence == previous.sequence {
+                ensure!(reference == previous.snapshot, DivergedHistorySnafu);
+                let snapshot = load_snapshot(store, &reference, sequence).await?;
+                ensure!(
+                    snapshot.snapshot_id == previous.snapshot_id,
+                    DivergedHistorySnafu
+                );
+                for (key, baseline) in snapshot_files(&snapshot) {
+                    if let Some(candidate) = files.remove(&key)
+                        && &candidate != baseline
+                    {
+                        return Err(ReadError::DigestMismatch { key }.into());
+                    }
+                }
+                break;
+            }
+        }
         let snapshot = load_snapshot(store, &reference, sequence).await?;
         files.insert(snapshot_key(&reference), reference);
-        for table in [
-            CatalogTable::Models,
-            CatalogTable::ModelFiles,
-            CatalogTable::Groups,
-        ] {
-            let reference = table.reference(&snapshot);
-            let key = catalog_key(table, reference);
+        for (key, reference) in snapshot_files(&snapshot) {
             match files.entry(key) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    load_verified(store, entry.key(), reference).await?;
                     entry.insert(reference.clone());
                 }
                 std::collections::btree_map::Entry::Occupied(entry) if entry.get() != reference => {
@@ -463,22 +548,51 @@ async fn collect_publication_files(
                 _ => {}
             }
         }
-        for blob in snapshot.managed_blobs {
-            let key = blob_key(&blob.digest);
-            if files.get(&key) != Some(&blob) {
-                verify_blob(store, &key, &blob).await?;
-                files.insert(key, blob);
-            }
-        }
         match snapshot.parent {
             Some(parent) => {
                 reference = parent;
                 sequence -= 1;
             }
-            None => break,
+            None => {
+                ensure!(previous.is_none(), DivergedHistorySnafu);
+                break;
+            }
         }
     }
     Ok(files)
+}
+
+fn snapshot_files(snapshot: &Snapshot) -> impl Iterator<Item = (String, &FileRef)> {
+    [
+        CatalogTable::Models,
+        CatalogTable::ModelFiles,
+        CatalogTable::Groups,
+    ]
+    .into_iter()
+    .map(|table| {
+        let reference = table.reference(snapshot);
+        (catalog_key(table, reference), reference)
+    })
+    .chain(
+        snapshot
+            .managed_blobs
+            .iter()
+            .map(|blob| (blob_key(&blob.digest), blob)),
+    )
+}
+
+async fn verify_publication_files(
+    store: &dyn ReadStore,
+    files: &BTreeMap<String, FileRef>,
+) -> Result<()> {
+    for (key, reference) in files {
+        if key.starts_with("blobs/") {
+            verify_blob(store, key, reference).await?;
+        } else {
+            load_verified(store, key, reference).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn verify_blob(store: &dyn ReadStore, key: &str, expected: &FileRef) -> Result<()> {
