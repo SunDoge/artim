@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/SunDoge/artim/compare/v0.1.2...v0.1.3) - 2026-11-30
+
+### Added
+
+- publish registry updates incrementally with upload progress
+- record publication times with Jiff
+
 ## [0.1.2](https://github.com/SunDoge/artim/compare/v0.1.1...v0.1.2) - 2026-11-29
 
 ### Added
