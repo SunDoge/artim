@@ -18,6 +18,9 @@ use std::{
 };
 use usage_rs::{Args, Cli, Config, Subcommands, ValueEnum, completion::Completion};
 
+#[cfg(feature = "tui")]
+mod tui;
+
 #[derive(Debug, Cli)]
 #[usage(bin = "artim", version = env!("CARGO_PKG_VERSION"), about = "Publish, plan, and download artifacts", completion)]
 struct App {
@@ -46,6 +49,8 @@ enum Command {
     #[cfg(feature = "sql")]
     Sql(SqlCommand),
     Models(Models),
+    #[cfg(feature = "tui")]
+    Tui(tui::Options),
     Groups(GroupSource),
     Plan(Plan),
     Pull(Pull),
@@ -283,9 +288,8 @@ struct SqlCommand {
 /// List model versions with their variants, input resolutions, and download sizes
 #[derive(Debug, Args)]
 struct Models {
-    /// Static registry URL or ms://owner/repository[@revision]
-    #[usage(long)]
-    from: Option<String>,
+    #[usage(flatten)]
+    source: ModelCatalogSource,
     #[usage(long)]
     name: Option<String>,
     /// Match the exact stored version string
@@ -297,6 +301,15 @@ struct Models {
     /// Print model records with IDs and the pinned snapshot as JSON
     #[usage(long)]
     json: bool,
+}
+
+/// Select the registry snapshot used by model browsing commands.
+#[derive(Debug, Args)]
+struct ModelCatalogSource {
+    /// Static registry URL or ms://owner/repository[@revision]
+    #[usage(long)]
+    from: Option<String>,
+    /// Read a historical snapshot
     #[usage(long)]
     snapshot: Option<String>,
     #[usage(long)]
@@ -603,6 +616,9 @@ enum Error {
     HuggingFaceFile { value: String },
     #[snafu(display("read-only client operation failed: {source}"))]
     Reader { source: artim_reader::Error },
+    #[cfg(feature = "tui")]
+    #[snafu(transparent)]
+    Tui { source: tui::Error },
     #[snafu(display("failed to serialize {kind} JSON Schema"))]
     SchemaSerialize {
         source: serde_json::Error,
@@ -1187,33 +1203,15 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                 }
                 (None, None) => None,
             };
-            let remote = command.from.or_else(|| {
-                (!registry_explicit)
-                    .then(|| settings.registry_url.clone())
-                    .flatten()
-            });
-            let (snapshot_id, objects) = if let Some(url) = remote {
-                let reader = open_remote_reader(
-                    &url,
-                    ArtimReader::builder(&url),
-                    command.snapshot,
-                    settings.reader_cache,
-                    command.proxy.or(settings.reader_proxy),
-                )
-                .await?;
-                let objects = reader
-                    .find_models(command.name.as_deref(), filter.as_ref())
-                    .await
-                    .context(ReaderSnafu)?;
-                (reader.snapshot().snapshot_id.clone(), objects)
-            } else {
-                let reader = reader(&registry_root, command.snapshot.as_deref()).await?;
-                let objects =
-                    artim_reader::find_models(&reader, command.name.as_deref(), filter.as_ref())
-                        .await
-                        .context(ReaderSnafu)?;
-                (reader.snapshot().snapshot_id.clone(), objects)
-            };
+            let (snapshot_id, objects) = load_model_catalog(
+                &registry_root,
+                registry_explicit,
+                &settings,
+                command.source,
+                command.name.as_deref(),
+                filter.as_ref(),
+            )
+            .await?;
             if command.json {
                 print_json(
                     &ModelListing {
@@ -1225,6 +1223,20 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
             } else {
                 print_models(&objects)?;
             }
+        }
+        #[cfg(feature = "tui")]
+        Command::Tui(options) => {
+            tui::ensure_terminal()?;
+            let (snapshot_id, objects) = load_model_catalog(
+                &registry_root,
+                registry_explicit,
+                &settings,
+                options.source,
+                options.name.as_deref(),
+                None,
+            )
+            .await?;
+            tui::run(snapshot_id, objects)?;
         }
         Command::Groups(source) => {
             print_group_info(&registry_root, registry_explicit, &settings, source, None).await?;
@@ -1408,6 +1420,42 @@ fn print_model_installation(
     )
 }
 
+async fn load_model_catalog(
+    registry_root: &Path,
+    registry_explicit: bool,
+    settings: &Settings,
+    source: ModelCatalogSource,
+    name: Option<&str>,
+    filter: Option<&ModelVersionFilter>,
+) -> Result<(String, Vec<ModelRecord>), Error> {
+    let remote = source.from.or_else(|| {
+        (!registry_explicit)
+            .then(|| settings.registry_url.clone())
+            .flatten()
+    });
+    if let Some(url) = remote {
+        let reader = open_remote_reader(
+            &url,
+            ArtimReader::builder(&url),
+            source.snapshot,
+            settings.reader_cache.clone(),
+            source.proxy.or_else(|| settings.reader_proxy.clone()),
+        )
+        .await?;
+        let objects = reader
+            .find_models(name, filter)
+            .await
+            .context(ReaderSnafu)?;
+        Ok((reader.snapshot().snapshot_id.clone(), objects))
+    } else {
+        let reader = reader(registry_root, source.snapshot.as_deref()).await?;
+        let objects = artim_reader::find_models(&reader, name, filter)
+            .await
+            .context(ReaderSnafu)?;
+        Ok((reader.snapshot().snapshot_id.clone(), objects))
+    }
+}
+
 async fn print_group_info(
     registry_root: &Path,
     registry_explicit: bool,
@@ -1550,6 +1598,14 @@ fn into_model_document(
     Ok(record)
 }
 
+fn model_property<'a>(model: &'a Model, key: &str) -> &'a str {
+    model
+        .metadata
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+}
+
 fn print_models(objects: &[ModelRecord]) -> Result<(), Error> {
     let models = objects
         .iter()
@@ -1581,26 +1637,38 @@ fn print_models(objects: &[ModelRecord]) -> Result<(), Error> {
     let show_ids = models
         .iter()
         .any(|model| model.name.is_empty() && model.version.is_empty());
+    let show_variant = models.iter().any(|model| !model.variant.is_empty());
+    let properties: Vec<_> = [("arch", "ARCH"), ("model_size", "MODEL SIZE")]
+        .into_iter()
+        .filter_map(|(key, label)| {
+            let width = objects
+                .iter()
+                .map(|record| model_property(&record.model, key).chars().count())
+                .max()
+                .unwrap_or_default();
+            (width > 0).then_some((key, label, width.max(label.len())))
+        })
+        .collect();
     if show_names {
         print!("{:<name_width$}  {:<version_width$}  ", "MODEL", "VERSION");
     }
+    for &(_, label, width) in &properties {
+        print!("{label:<width$}  ");
+    }
+    if show_variant {
+        print!("{:<variant_width$}  ", "VARIANT");
+    }
     println!(
-        "{:<variant_width$}  {:<12}  {:<11}{}",
-        "VARIANT",
+        "{:<12}  {:<11}{}",
         "INPUT (px)",
         "DOWNLOAD",
         if show_ids { "  OBJECT ID" } else { "" }
     );
-    for model in models {
+    for (object, model) in objects.iter().zip(models) {
         let input = if model.input_width > 0 && model.input_height > 0 {
             format!("{}x{}", model.input_width, model.input_height)
         } else {
             "-".into()
-        };
-        let variant = if model.variant.is_empty() {
-            "-"
-        } else {
-            &model.variant
         };
         if show_names {
             print!(
@@ -1608,8 +1676,21 @@ fn print_models(objects: &[ModelRecord]) -> Result<(), Error> {
                 model.name, model.version
             );
         }
+        for &(key, _, width) in &properties {
+            let value = model_property(&object.model, key);
+            let value = if value.is_empty() { "-" } else { value };
+            print!("{value:<width$}  ");
+        }
+        if show_variant {
+            let variant = if model.variant.is_empty() {
+                "-"
+            } else {
+                &model.variant
+            };
+            print!("{variant:<variant_width$}  ");
+        }
         let size = format!("{:.2} MiB", model.total_size as f64 / 1_048_576.0);
-        print!("{variant:<variant_width$}  {input:<12}  {size:<11}");
+        print!("{input:<12}  {size:<11}");
         if show_ids {
             print!("  {}", model.object_id);
         }

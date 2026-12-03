@@ -57,7 +57,7 @@ fn lists_models_with_properties_and_no_names_or_versions() {
         &path,
         "model:opaque",
         serde_json::from_str(
-            r#"{"variant":"nano","input_width":960,"input_height":960,"format":"onnx"}"#,
+            r#"{"arch":"yolox","model_size":"nano","input_width":960,"input_height":960,"format":"onnx"}"#,
         )
         .unwrap(),
         None,
@@ -67,11 +67,13 @@ fn lists_models_with_properties_and_no_names_or_versions() {
 
     let list = success(&registry, &["models"]);
     let columns = list.lines().next().unwrap();
-    assert!(!columns.contains("MODEL") && !columns.contains("VERSION"));
+    assert!(columns.starts_with("ARCH  ") && columns.contains("MODEL SIZE"));
+    assert!(!columns.contains("VERSION") && !columns.contains("VARIANT"));
+    assert!(list.contains("yolox"));
     assert!(list.contains("nano") && list.contains("960x960") && list.contains("model:opaque"));
     #[cfg(feature = "sql")]
     {
-        let sql = "SELECT _refnix_id, name, version FROM models WHERE format = 'onnx'";
+        let sql = "SELECT _refnix_id, name, version FROM models WHERE arch = 'yolox' AND model_size = 'nano' AND input_width = 960 AND format = 'onnx'";
         let result: serde_json::Value =
             serde_json::from_str(&success(&registry, &["sql", sql])).unwrap();
         assert_eq!(

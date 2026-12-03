@@ -109,12 +109,14 @@ The version then downloads from its own Registry. Use
 
 ## Custom metadata and downloadable variants
 
-Add model-specific fields directly to a `[[models]]` table. For example, YOLOX declares
-`exposes_nms_threshold = true` for the variant with that ONNX input. Import preserves the field
-in the model's JSON document. With the SQL feature, filter on the field directly:
+Add model-specific fields directly to a `[[models]]` table. The YOLOX example
+records `arch = "yolox"`, `model_size = "nano"` or `"tiny"`, and input dimensions
+as separate fields. It also records whether the ONNX model exposes an NMS threshold
+input. Import preserves these fields in the model's JSON document, so SQL can select
+records by their properties.
 
 ```bash
-artim sql "SELECT name, version FROM models WHERE exposes_nms_threshold = TRUE AND input_height = 960"
+artim sql "SELECT _refnix_id, model_size FROM models WHERE arch = 'yolox' AND exposes_nms_threshold = TRUE AND input_height = 960"
 ```
 
 To distribute several formats or quantizations from one checkpoint, declare one

@@ -1,9 +1,23 @@
 # Querying and downloading with the CLI
 
+## Browse a snapshot in the terminal
+
+Run `artim --registry ./registry tui` for a local registry, or
+`artim tui --from ms://owner/repository` for a remote one. Use `--snapshot <id>`
+to browse a historical snapshot or `--name <model>` to limit the list. The
+browser shows format, precision, input resolution, and download size. The
+architecture, model size, name, and version columns appear when records declare
+those fields. The details panel shows the record ID, additional metadata, and
+file paths and sizes.
+
+Use the arrow keys to select a model, Tab to switch to its details, and the
+arrow keys to scroll the details. Press Esc or q to exit.
+
 ## List and download model versions
 
-Use `artim models` to list versions, architecture variants, input dimensions, and download
-sizes without fetching weights. This works with a local `--registry` or a remote `--from` source.
+Use `artim models` to list versions, architectures, model sizes, input dimensions,
+and download sizes without fetching weights. This works with a local `--registry`
+or a remote `--from` source.
 For example:
 
 ```bash
@@ -64,6 +78,14 @@ query that returns exactly one row containing `_refnix_id`:
 ```bash
 artim pull --from ms://SunDoge/yolox-manga-text-detection \
   --sql "SELECT _refnix_id FROM models WHERE exposes_nms_threshold = TRUE"
+```
+
+After publishing the updated [YOLOX example](../examples/yolox-manga-text-detection/artim.toml)
+to a local registry, select a model by architecture, model size, and resolution.
+
+```bash
+artim --registry ./registry pull \
+  --sql "SELECT _refnix_id FROM models WHERE arch = 'yolox' AND model_size = 'tiny' AND input_width = 960 AND input_height = 960 AND format = 'onnx'"
 ```
 
 ## Groups and installation plans
