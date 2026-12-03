@@ -39,6 +39,6 @@ tempfile = "3.15"
 tokio = { version = "1.43", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "1.2"
-usage-config = { version = "=7.3.0", features = ["toml"] }
+usage-config = { version = "=7.4.1", features = ["toml"] }
 usage-rs = { version = "7.3.0", features = ["completions", "config"] }
 uuid = { version = "1.12", features = ["v4"] }
