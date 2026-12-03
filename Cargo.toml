@@ -18,7 +18,7 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 async-trait = "0.1.92"
-base64 = "0.22.1"
+base64 = "0.23.1"
 blake3 = "1.8.7"
 dotenvy = "0.15.7"
 futures-util = "0.3.31"
