@@ -1,11 +1,12 @@
 use artim_core::{
-    ArtifactFile, LocalStore, Model, ModelRecord, ObjectStore, ReadStore, SnapshotReader,
+    ArtifactFile, CasCondition, LocalStore, Model, ModelRecord, ObjectStore, ObjectVersion,
+    ReadStore, SnapshotReader,
     registry::{
         CatalogTable, Error as ReadError, FileRef, Head, catalog_key, read_head, snapshot_key,
     },
     store::Error as StoreError,
 };
-use artim_writer::{Error, RegistryWriter, UploadEvent, UploadProgress};
+use artim_writer::{Error, GcOptions, RegistryWriter, UploadEvent, UploadProgress};
 use async_trait::async_trait;
 use std::sync::Arc;
 
@@ -205,6 +206,15 @@ impl ReadStore for FailingTarget {
     async fn exists(&self, key: &str) -> Result<bool, StoreError> {
         self.local.exists(key).await
     }
+    async fn get_versioned(
+        &self,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, ObjectVersion)>, StoreError> {
+        if self.fail_reads {
+            self.check(key)?;
+        }
+        self.local.get_versioned(key).await
+    }
 }
 
 #[async_trait]
@@ -216,6 +226,15 @@ impl ObjectStore for FailingTarget {
     async fn put_mutable(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
         self.check(key)?;
         self.local.put_mutable(key, bytes).await
+    }
+    async fn put_mutable_cas(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: &CasCondition,
+    ) -> Result<(), StoreError> {
+        self.check(key)?;
+        self.local.put_mutable_cas(key, bytes, expected).await
     }
 }
 
@@ -504,4 +523,295 @@ async fn streams_managed_blob_and_rejects_corruption_without_advancing_head() {
             .unwrap(),
         expected
     );
+}
+
+#[tokio::test]
+async fn local_cas_rejects_concurrent_head_update() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = LocalStore::new(directory.path());
+    assert!(store.get_versioned("HEAD").await.unwrap().is_none());
+
+    store
+        .put_mutable_cas("HEAD", b"v1", &CasCondition::CreateOnly)
+        .await
+        .unwrap();
+    let (bytes, v1) = store.get_versioned("HEAD").await.unwrap().unwrap();
+    assert_eq!(bytes, b"v1");
+
+    // Duplicate CreateOnly must fail with CasConflict.
+    let duplicate = store
+        .put_mutable_cas("HEAD", b"v2", &CasCondition::CreateOnly)
+        .await;
+    assert!(matches!(
+        duplicate,
+        Err(StoreError::CasConflict { ref key }) if key == "HEAD"
+    ));
+
+    // Matching version succeeds.
+    store
+        .put_mutable_cas("HEAD", b"v2", &CasCondition::Matches(v1.clone()))
+        .await
+        .unwrap();
+    let (bytes, v2) = store.get_versioned("HEAD").await.unwrap().unwrap();
+    assert_eq!(bytes, b"v2");
+    assert_ne!(v1, v2);
+
+    // Stale version fails with CasConflict and leaves v2 untouched.
+    let stale = store
+        .put_mutable_cas("HEAD", b"v3", &CasCondition::Matches(v1))
+        .await;
+    assert!(matches!(
+        stale,
+        Err(StoreError::CasConflict { ref key }) if key == "HEAD"
+    ));
+    assert_eq!(store.get("HEAD").await.unwrap(), b"v2");
+}
+
+#[tokio::test]
+async fn concurrent_local_publish_serializes_cleanly() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_path_buf();
+    let writer = RegistryWriter::init(&root).await.unwrap();
+
+    // Publish initial snapshot so subsequent concurrent writers race on advancing HEAD.
+    writer.stage_model(model("model:base")).await.unwrap();
+    writer.publish().await.unwrap();
+
+    let mut tasks = Vec::new();
+    for i in 0..6 {
+        let root = root.clone();
+        tasks.push(tokio::spawn(async move {
+            let writer = RegistryWriter::open_local(root);
+            writer
+                .stage_model(model(&format!("model:worker-{i}")))
+                .await
+                .unwrap();
+            writer.publish().await.unwrap()
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+
+    let reader = SnapshotReader::open_local(&root, None).await.unwrap();
+    let mut ids: Vec<_> = reader
+        .models()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| record.id)
+        .collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec![
+            "model:base",
+            "model:worker-0",
+            "model:worker-1",
+            "model:worker-2",
+            "model:worker-3",
+            "model:worker-4",
+            "model:worker-5",
+        ]
+    );
+}
+
+struct RacingTarget {
+    local: LocalStore,
+    competing_head: Vec<u8>,
+}
+
+#[async_trait]
+impl ReadStore for RacingTarget {
+    async fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
+        self.local.get(key).await
+    }
+    async fn exists(&self, key: &str) -> Result<bool, StoreError> {
+        self.local.exists(key).await
+    }
+    async fn get_versioned(
+        &self,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, ObjectVersion)>, StoreError> {
+        self.local.get_versioned(key).await
+    }
+}
+
+#[async_trait]
+impl ObjectStore for RacingTarget {
+    async fn put_immutable(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        self.local.put_immutable(key, bytes).await
+    }
+    async fn put_mutable(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        self.local.put_mutable(key, bytes).await
+    }
+    async fn put_mutable_cas(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: &CasCondition,
+    ) -> Result<(), StoreError> {
+        if key == "HEAD" {
+            // Simulate a concurrent writer updating HEAD right before our CAS lands.
+            self.local.put_mutable("HEAD", &self.competing_head).await?;
+        }
+        self.local.put_mutable_cas(key, bytes, expected).await
+    }
+}
+
+#[tokio::test]
+async fn sync_store_rejects_concurrent_target_head_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = RegistryWriter::init(directory.path().join("source"))
+        .await
+        .unwrap();
+    source.stage_model(model("model:first")).await.unwrap();
+    let first = source.publish().await.unwrap();
+
+    let target_local = LocalStore::new(directory.path().join("target"));
+    source.export_to(&first, &target_local).await.unwrap();
+
+    source.stage_model(model("model:second")).await.unwrap();
+    let second = source.publish().await.unwrap();
+
+    let competing_head = b"{\"competing\":\"head\"}".to_vec();
+    let racing = RacingTarget {
+        local: target_local.clone(),
+        competing_head: competing_head.clone(),
+    };
+    let error = source.export_to(&second, &racing).await.unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Store {
+            source: StoreError::CasConflict { ref key }
+        } if key == "HEAD"
+    ));
+    // Target HEAD must still hold the competing writer's bytes, not ours.
+    assert_eq!(target_local.get("HEAD").await.unwrap(), competing_head);
+}
+
+#[tokio::test]
+async fn remove_compact_and_gc_reclaims_unreferenced_blobs_and_snapshots() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let writer = RegistryWriter::init(root).await.unwrap();
+
+    let kept_blob = writer.store_blob(b"kept-weights").await.unwrap();
+    let dropped_blob = writer.store_blob(b"dropped-weights").await.unwrap();
+    let orphan_blob = writer.store_blob(b"never-published-orphan").await.unwrap();
+
+    let mut kept = model("model:keep");
+    kept.model.files.push(ArtifactFile {
+        path: "keep.bin".into(),
+        blob: kept_blob.clone(),
+        ..Default::default()
+    });
+    let mut dropped = model("model:drop");
+    dropped.model.files.push(ArtifactFile {
+        path: "drop.bin".into(),
+        blob: dropped_blob.clone(),
+        ..Default::default()
+    });
+
+    writer.stage_model(kept).await.unwrap();
+    writer.stage_model(dropped).await.unwrap();
+    writer
+        .stage_group(
+            "group:uses-drop".into(),
+            artim_core::model_group::ModelGroup {
+                mode: "test".into(),
+                runtime: artim_core::model_group::GroupRuntime {
+                    name: "onnx".into(),
+                    version: None,
+                    notes: None,
+                },
+                quantization: None,
+                description: None,
+                recommended: false,
+                features: Vec::new(),
+                members: vec![artim_core::model_group::GroupMember {
+                    name: "main".into(),
+                    model_id: "model:drop".into(),
+                    description: None,
+                    entrypoint: Some("drop.bin".into()),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let first = writer.publish().await.unwrap();
+    assert_eq!(first.sequence, 1);
+
+    // Grace period protects recently written orphan blobs.
+    let guarded = writer.gc(GcOptions::default()).await.unwrap();
+    assert_eq!(guarded.deleted_objects, 0);
+    assert_eq!(guarded.skipped_recent_objects, 1);
+
+    // Dry run reports the orphan without deleting it.
+    let dry = writer
+        .gc(GcOptions {
+            dry_run: true,
+            min_age: std::time::Duration::ZERO,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dry.deleted_objects, 1);
+    assert_eq!(dry.deleted_keys, vec![orphan_blob.uris[0].clone()]);
+    assert!(LocalStore::new(root).exists(&orphan_blob.uris[0]).await.unwrap());
+
+    // Removing a model still referenced by a group must be rejected.
+    writer
+        .stage_remove_model("model:drop".into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        writer.publish().await,
+        Err(Error::GroupMember { .. })
+    ));
+
+    // Removing the group together with the model succeeds.
+    writer
+        .stage_remove_group("group:uses-drop".into())
+        .await
+        .unwrap();
+    let second = writer.publish().await.unwrap();
+    assert_eq!(second.sequence, 2);
+    assert!(second.parent.is_some());
+
+    // Before compact, parent snapshot still references dropped_blob, so GC only reclaims orphan_blob.
+    let before_compact = writer
+        .gc(GcOptions {
+            dry_run: false,
+            min_age: std::time::Duration::ZERO,
+        })
+        .await
+        .unwrap();
+    assert_eq!(before_compact.deleted_keys, vec![orphan_blob.uris[0].clone()]);
+    assert!(LocalStore::new(root).exists(&dropped_blob.uris[0]).await.unwrap());
+
+    // Compact collapses history into a fresh root snapshot (sequence 1, parent None).
+    let compacted = writer.compact().await.unwrap();
+    assert_eq!(compacted.sequence, 1);
+    assert!(compacted.parent.is_none());
+
+    // GC now reclaims old snapshots, old catalogs, and dropped_blob, keeping kept_blob intact.
+    let after_compact = writer
+        .gc(GcOptions {
+            dry_run: false,
+            min_age: std::time::Duration::ZERO,
+        })
+        .await
+        .unwrap();
+    assert!(after_compact.deleted_keys.contains(&dropped_blob.uris[0]));
+    assert!(!after_compact.deleted_keys.contains(&kept_blob.uris[0]));
+
+    let store = LocalStore::new(root);
+    assert!(!store.exists(&dropped_blob.uris[0]).await.unwrap());
+    assert!(store.exists(&kept_blob.uris[0]).await.unwrap());
+
+    let reader = SnapshotReader::open_local(root, None).await.unwrap();
+    let models = reader.models().await.unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "model:keep");
+    assert!(reader.groups().await.unwrap().is_empty());
 }

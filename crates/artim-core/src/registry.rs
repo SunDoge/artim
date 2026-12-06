@@ -1,6 +1,7 @@
 use crate::{
     Algorithm, ArtifactFile, Digest, LocalStore, Model, ModelRecord, ReadStore, blake3,
     model_group::ModelGroup,
+    store::ObjectVersion,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
@@ -203,11 +204,18 @@ pub fn blob_key(digest: &Digest) -> String {
 }
 
 pub async fn read_head(store: &dyn ReadStore) -> Result<(Head, Snapshot, Vec<u8>)> {
-    ensure!(
-        store.exists(HEAD).await.context(StoreSnafu)?,
-        NoSnapshotSnafu
-    );
-    let bytes = store.get(HEAD).await.context(StoreSnafu)?;
+    let (head, snapshot, bytes, _) = read_head_versioned(store)
+        .await?
+        .context(NoSnapshotSnafu)?;
+    Ok((head, snapshot, bytes))
+}
+
+pub async fn read_head_versioned(
+    store: &dyn ReadStore,
+) -> Result<Option<(Head, Snapshot, Vec<u8>, ObjectVersion)>> {
+    let Some((bytes, version)) = store.get_versioned(HEAD).await.context(StoreSnafu)? else {
+        return Ok(None);
+    };
     let head = Head::decode(&bytes)?;
     let snapshot = load_snapshot(store, &head.snapshot, head.sequence).await?;
     ensure!(
@@ -216,7 +224,7 @@ pub async fn read_head(store: &dyn ReadStore) -> Result<(Head, Snapshot, Vec<u8>
             id: &head.snapshot_id,
         }
     );
-    Ok((head, snapshot, bytes))
+    Ok(Some((head, snapshot, bytes, version)))
 }
 
 #[doc(hidden)]

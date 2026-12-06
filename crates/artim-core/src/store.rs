@@ -1,5 +1,5 @@
 use crate::{
-    Algorithm,
+    Algorithm, blake3,
     digest::Hasher,
     registry::{FileRef, blob_key},
 };
@@ -52,6 +52,8 @@ pub enum Error {
     },
     #[snafu(display("immutable object already exists with different bytes: {}", path.display()))]
     ImmutableConflict { path: PathBuf },
+    #[snafu(display("concurrent modification detected for {key}"))]
+    CasConflict { key: String },
     #[snafu(display("bytes do not match expected digest and size for {key}"))]
     Integrity { key: String },
     #[snafu(display("remote storage operation {operation} failed for {key}"))]
@@ -62,10 +64,76 @@ pub enum Error {
     },
 }
 
+/// Opaque version token returned by [`ReadStore::get_versioned`] for CAS updates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectVersion {
+    pub e_tag: Option<String>,
+    pub version: Option<String>,
+}
+
+impl ObjectVersion {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            e_tag: Some(blake3(bytes).to_string()),
+            version: None,
+        }
+    }
+}
+
+/// Precondition for [`ObjectStore::put_mutable_cas`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CasCondition {
+    /// Succeed only if the key does not exist yet.
+    CreateOnly,
+    /// Succeed only if the key currently matches this version token.
+    Matches(ObjectVersion),
+}
+
+/// Acquire a cross-process exclusive advisory file lock on `path`.
+pub async fn lock_exclusive(path: PathBuf) -> Result<std::fs::File, Error> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await.context(IoSnafu {
+            operation: "creating lock directory",
+            path: parent,
+        })?;
+    }
+    let lock_path = path.clone();
+    tokio::task::spawn_blocking(move || -> io::Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        file.lock()?;
+        Ok(file)
+    })
+    .await
+    .map_err(|source| Error::Io {
+        source: io::Error::other(source),
+        operation: "joining lock task for",
+        path: path.clone(),
+    })?
+    .context(IoSnafu {
+        operation: "locking",
+        path,
+    })
+}
+
 #[async_trait]
 pub trait ReadStore: Send + Sync + 'static {
     async fn get(&self, key: &str) -> Result<Vec<u8>, Error>;
     async fn exists(&self, key: &str) -> Result<bool, Error>;
+
+    /// Read an object along with its version token, returning `Ok(None)` if absent.
+    async fn get_versioned(&self, key: &str) -> Result<Option<(Vec<u8>, ObjectVersion)>, Error> {
+        if !self.exists(key).await? {
+            return Ok(None);
+        }
+        let bytes = self.get(key).await?;
+        let version = ObjectVersion::from_bytes(&bytes);
+        Ok(Some((bytes, version)))
+    }
 
     /// Open an object body for incremental reads. The default adapts buffered stores.
     async fn open(&self, key: &str) -> Result<Box<ByteReader<'static>>, Error> {
@@ -73,10 +141,34 @@ pub trait ReadStore: Send + Sync + 'static {
     }
 }
 
+/// Metadata for a stored object returned by [`GcStore::list_prefix`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredObject {
+    pub key: String,
+    pub size: u64,
+    pub modified_at: Option<jiff::Timestamp>,
+}
+
+/// Optional garbage-collection operations supported by enumerable object stores.
+#[async_trait]
+pub trait GcStore: ObjectStore {
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<StoredObject>, Error>;
+    async fn delete(&self, key: &str) -> Result<(), Error>;
+}
+
 #[async_trait]
 pub trait ObjectStore: ReadStore {
     async fn put_immutable(&self, key: &str, bytes: &[u8]) -> Result<(), Error>;
     async fn put_mutable(&self, key: &str, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Atomically update a mutable key only if `expected` holds, returning
+    /// [`Error::CasConflict`] when a concurrent writer changed the key.
+    async fn put_mutable_cas(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: &CasCondition,
+    ) -> Result<(), Error>;
 
     /// Store a stream only if it matches its expected digest and size.
     /// Buffered stores may use this default implementation.
@@ -272,6 +364,22 @@ impl ReadStore for LocalStore {
             path,
         })
     }
+
+    async fn get_versioned(&self, key: &str) -> Result<Option<(Vec<u8>, ObjectVersion)>, Error> {
+        let path = self.path(key);
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => {
+                let version = ObjectVersion::from_bytes(&bytes);
+                Ok(Some((bytes, version)))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(Error::Io {
+                operation: "reading",
+                path,
+                source,
+            }),
+        }
+    }
 }
 
 #[async_trait]
@@ -311,6 +419,125 @@ impl ObjectStore for LocalStore {
 
     async fn put_mutable(&self, key: &str, bytes: &[u8]) -> Result<(), Error> {
         self.atomic_write(&self.path(key), bytes).await
+    }
+
+    async fn put_mutable_cas(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: &CasCondition,
+    ) -> Result<(), Error> {
+        let path = self.path(key);
+        let lock_path = cas_lock_path(&path, &self.root);
+        let _guard = lock_exclusive(lock_path).await?;
+        let current = match tokio::fs::read(&path).await {
+            Ok(current) => Some(ObjectVersion::from_bytes(&current)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(source) => {
+                return Err(Error::Io {
+                    operation: "reading current mutable object for CAS",
+                    path,
+                    source,
+                });
+            }
+        };
+        let matches = match (expected, current.as_ref()) {
+            (CasCondition::CreateOnly, None) => true,
+            (CasCondition::Matches(expected_version), Some(actual_version)) => {
+                actual_version == expected_version
+            }
+            _ => false,
+        };
+        ensure!(matches, CasConflictSnafu { key });
+        self.atomic_write(&path, bytes).await
+    }
+}
+
+fn cas_lock_path(path: &Path, root: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or(root);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("object");
+    parent.join(format!(".{name}.lock"))
+}
+
+#[async_trait]
+impl GcStore for LocalStore {
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<StoredObject>, Error> {
+        let base = self.path(prefix);
+        match tokio::fs::metadata(&base).await {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => {
+                return Err(Error::Io {
+                    operation: "listing directory",
+                    path: base,
+                    source,
+                });
+            }
+        }
+        let mut stack = vec![base];
+        let mut objects = Vec::new();
+        while let Some(dir) = stack.pop() {
+            let mut entries = tokio::fs::read_dir(&dir).await.context(IoSnafu {
+                operation: "reading directory",
+                path: &dir,
+            })?;
+            while let Some(entry) = entries.next_entry().await.context(IoSnafu {
+                operation: "iterating directory",
+                path: &dir,
+            })? {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let meta = tokio::fs::symlink_metadata(&path).await.context(IoSnafu {
+                    operation: "reading metadata",
+                    path: &path,
+                })?;
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file() {
+                    let relative = path.strip_prefix(&self.root).map_err(|_| Error::Io {
+                        source: io::Error::other("listed path escaped store root"),
+                        operation: "normalizing key",
+                        path: path.clone(),
+                    })?;
+                    let key = relative
+                        .components()
+                        .map(|component| component.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let modified_at = meta
+                        .modified()
+                        .ok()
+                        .and_then(|time| jiff::Timestamp::try_from(time).ok());
+                    objects.push(StoredObject {
+                        key,
+                        size: meta.len(),
+                        modified_at,
+                    });
+                }
+            }
+        }
+        objects.sort_by(|left, right| left.key.cmp(&right.key));
+        Ok(objects)
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), Error> {
+        let path = self.path(key);
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(Error::Io {
+                operation: "deleting",
+                path,
+                source,
+            }),
+        }
     }
 }
 

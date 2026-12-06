@@ -1,18 +1,19 @@
 use crate::{
     digest::Hasher,
     registry::FileRef,
-    store::{ByteReader, Error as StoreError, ObjectStore, ReadStore, hash_reader},
+    store::{
+        ByteReader, CasCondition, Error as StoreError, GcStore, ObjectStore, ObjectVersion,
+        ReadStore, StoredObject, hash_reader,
+    },
 };
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use object_store::{
-    Attribute, Attributes, ObjectStore as _, ObjectStoreExt, PutMultipartOptions, PutPayload,
-    WriteMultipart,
-    aws::{AmazonS3, AmazonS3Builder},
-    path::Path,
+    Attribute, Attributes, ObjectStore as _, ObjectStoreExt, PutMode, PutMultipartOptions,
+    PutOptions, PutPayload, UpdateVersion, WriteMultipart, aws::AmazonS3Builder, path::Path,
 };
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
-use std::io;
+use std::{io, sync::Arc};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
 
@@ -36,11 +37,19 @@ pub enum Error {
 
 #[derive(Debug)]
 pub struct S3Store {
-    store: AmazonS3,
+    store: Arc<dyn object_store::ObjectStore>,
     prefix: Path,
 }
 
 impl S3Store {
+    #[cfg(test)]
+    fn from_object_store(store: Arc<dyn object_store::ObjectStore>, prefix: &str) -> Self {
+        Self {
+            store,
+            prefix: Path::parse(prefix).expect("valid test prefix"),
+        }
+    }
+
     /// Uses standard AWS environment configuration. Endpoint overrides can use
     /// AWS_ENDPOINT_URL. Plain HTTP must be opted in through AWS_ALLOW_HTTP.
     pub fn from_env(target: &str) -> Result<Self, Error> {
@@ -57,10 +66,12 @@ impl S3Store {
         );
         Ok(Self {
             prefix: Path::parse(prefix).context(InvalidPrefixSnafu { prefix })?,
-            store: AmazonS3Builder::from_env()
-                .with_bucket_name(bucket)
-                .build()
-                .context(BuildSnafu { bucket })?,
+            store: Arc::new(
+                AmazonS3Builder::from_env()
+                    .with_bucket_name(bucket)
+                    .build()
+                    .context(BuildSnafu { bucket })?,
+            ),
         })
     }
 
@@ -139,6 +150,26 @@ impl ReadStore for S3Store {
             Err(source) => Err(remote(key, "HEAD S3 object", source)),
         }
     }
+
+    async fn get_versioned(
+        &self,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, ObjectVersion)>, StoreError> {
+        let response = match self.store.get(&self.path(key)?).await {
+            Ok(response) => response,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(source) => return Err(remote(key, "GET S3 object", source)),
+        };
+        let version = ObjectVersion {
+            e_tag: response.meta.e_tag.clone(),
+            version: response.meta.version.clone(),
+        };
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|source| remote(key, "read S3 object body", source))?;
+        Ok(Some((bytes.into(), version)))
+    }
 }
 
 #[async_trait]
@@ -211,6 +242,87 @@ impl ObjectStore for S3Store {
 
     async fn put_mutable(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
         self.put(key, bytes, false).await
+    }
+
+    async fn put_mutable_cas(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: &CasCondition,
+    ) -> Result<(), StoreError> {
+        let path = self.path(key)?;
+        let mode = match expected {
+            CasCondition::CreateOnly => PutMode::Create,
+            CasCondition::Matches(version) => PutMode::Update(UpdateVersion {
+                e_tag: version.e_tag.clone(),
+                version: version.version.clone(),
+            }),
+        };
+        let options = PutOptions {
+            mode,
+            attributes: attributes(key, false),
+            ..Default::default()
+        };
+        match self
+            .store
+            .put_opts(&path, PutPayload::from(bytes.to_vec()), options)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. },
+            ) => Err(StoreError::CasConflict {
+                key: key.to_owned(),
+            }),
+            Err(source) => Err(remote(key, "conditional PUT S3 object", source)),
+        }
+    }
+}
+
+#[async_trait]
+impl GcStore for S3Store {
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<StoredObject>, StoreError> {
+        let path = self.path(prefix)?;
+        let prefix_parts: Vec<String> = self
+            .prefix
+            .parts()
+            .map(|part| part.as_ref().to_owned())
+            .collect();
+        let mut stream = self.store.list(Some(&path));
+        let mut objects = Vec::new();
+        while let Some(meta) = stream
+            .try_next()
+            .await
+            .map_err(|source| remote(prefix, "LIST S3 prefix", source))?
+        {
+            let parts: Vec<String> = meta
+                .location
+                .parts()
+                .map(|part| part.as_ref().to_owned())
+                .collect();
+            let Some(rest) = parts.strip_prefix(prefix_parts.as_slice()) else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let modified_at = jiff::Timestamp::from_second(meta.last_modified.timestamp()).ok();
+            objects.push(StoredObject {
+                key: rest.join("/"),
+                size: meta.size,
+                modified_at,
+            });
+        }
+        objects.sort_by(|left, right| left.key.cmp(&right.key));
+        Ok(objects)
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        match self.store.delete(&self.path(key)?).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(source) => Err(remote(key, "DELETE S3 object", source)),
+        }
     }
 }
 
@@ -325,5 +437,69 @@ mod tests {
             hash_reader(&mut reader, Algorithm::Blake3).await.unwrap(),
             reference
         );
+    }
+
+    #[tokio::test]
+    async fn s3_cas_enforces_create_only_and_etag_match() {
+        let store = S3Store::from_object_store(Arc::new(InMemory::new()), "registry");
+        assert!(store.get_versioned("HEAD").await.unwrap().is_none());
+
+        store
+            .put_mutable_cas("HEAD", b"v1", &CasCondition::CreateOnly)
+            .await
+            .unwrap();
+        let (bytes, v1) = store.get_versioned("HEAD").await.unwrap().unwrap();
+        assert_eq!(bytes, b"v1");
+        assert!(v1.e_tag.is_some());
+
+        // Second CreateOnly must fail with CasConflict.
+        let conflict = store
+            .put_mutable_cas("HEAD", b"v2", &CasCondition::CreateOnly)
+            .await;
+        assert!(matches!(conflict, Err(StoreError::CasConflict { ref key }) if key == "HEAD"));
+
+        // Matching ETag succeeds.
+        store
+            .put_mutable_cas("HEAD", b"v2", &CasCondition::Matches(v1.clone()))
+            .await
+            .unwrap();
+        let (bytes, v2) = store.get_versioned("HEAD").await.unwrap().unwrap();
+        assert_eq!(bytes, b"v2");
+        assert_ne!(v1, v2);
+
+        // Stale ETag fails with CasConflict and does not overwrite v2.
+        let stale = store
+            .put_mutable_cas("HEAD", b"v3", &CasCondition::Matches(v1))
+            .await;
+        assert!(matches!(stale, Err(StoreError::CasConflict { ref key }) if key == "HEAD"));
+        assert_eq!(store.get("HEAD").await.unwrap(), b"v2");
+    }
+
+    #[tokio::test]
+    async fn s3_gc_store_lists_and_deletes_under_prefix() {
+        let store = S3Store::from_object_store(Arc::new(InMemory::new()), "registry");
+        store
+            .put_immutable("blobs/blake3/aaa", b"alpha")
+            .await
+            .unwrap();
+        store
+            .put_immutable("blobs/blake3/bbb", b"beta")
+            .await
+            .unwrap();
+        store
+            .put_immutable("snapshots/blake3/ccc.json", b"{}")
+            .await
+            .unwrap();
+
+        let blobs = store.list_prefix("blobs").await.unwrap();
+        let keys: Vec<_> = blobs.iter().map(|obj| obj.key.as_str()).collect();
+        assert_eq!(keys, vec!["blobs/blake3/aaa", "blobs/blake3/bbb"]);
+
+        store.delete("blobs/blake3/aaa").await.unwrap();
+        // Deleting an absent key is idempotent.
+        store.delete("blobs/blake3/aaa").await.unwrap();
+        let blobs = store.list_prefix("blobs").await.unwrap();
+        let keys: Vec<_> = blobs.iter().map(|obj| obj.key.as_str()).collect();
+        assert_eq!(keys, vec!["blobs/blake3/bbb"]);
     }
 }

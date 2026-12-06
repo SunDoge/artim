@@ -9,4 +9,6 @@ pub mod store;
 pub use digest::{Algorithm, Digest, blake3, sha256};
 pub use model::{ArtifactFile, ArtifactSource, BlobRef, LicenseDocument, Model, ModelRecord};
 pub use registry::{Snapshot, SnapshotReader};
-pub use store::{LocalStore, ObjectStore, ReadStore};
+pub use store::{
+    CasCondition, GcStore, LocalStore, ObjectStore, ObjectVersion, ReadStore, StoredObject,
+};

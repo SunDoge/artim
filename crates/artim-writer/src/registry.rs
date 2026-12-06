@@ -1,13 +1,14 @@
 use crate::{UploadEvent, UploadProgress};
 use artim_core::{
-    Algorithm, BlobRef, LocalStore, ModelRecord, ObjectStore, ReadStore, Snapshot, SnapshotReader,
-    blake3,
+    Algorithm, BlobRef, CasCondition, GcStore, LocalStore, ModelRecord, ObjectStore, ReadStore,
+    Snapshot, SnapshotReader, blake3,
     model_group::ModelGroup,
     registry::{
         CatalogTable, Error as ReadError, FileRef, FileRow, GroupRecord, HEAD, Head, ModelRow,
-        blob_key, catalog_key, load_snapshot, load_verified, read_head, snapshot_key,
+        blob_key, catalog_key, load_snapshot, load_verified, read_head, read_head_versioned,
+        snapshot_key,
     },
-    store::{ByteReader, hash_reader},
+    store::{ByteReader, hash_reader, lock_exclusive},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
@@ -17,6 +18,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
@@ -42,6 +44,10 @@ pub enum Error {
     },
     #[snafu(display("registry ID {id:?} conflicts with a published record"))]
     Conflict { id: String },
+    #[snafu(display("registry ID {id:?} was not found"))]
+    NotFound { id: String },
+    #[snafu(display("managed blob {key} referenced by snapshot is missing"))]
+    MissingBlob { key: String },
     #[snafu(display("invalid model {id:?}: {reason}"))]
     InvalidModel { id: String, reason: String },
     #[snafu(display("model {id:?} failed JSON Schema validation: {reason}"))]
@@ -65,12 +71,44 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 enum Staged {
     Model { record: ModelRecord },
     Group { record: GroupRecord },
+    RemoveModel { id: String },
+    RemoveGroup { id: String },
+}
+
+/// Options controlling unreachable object garbage collection.
+#[derive(Clone, Debug)]
+pub struct GcOptions {
+    pub dry_run: bool,
+    /// Skip unreachable objects modified more recently than this grace period
+    /// to avoid deleting blobs from concurrent in-flight uploads.
+    pub min_age: Duration,
+}
+
+impl Default for GcOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            min_age: Duration::from_secs(3600),
+        }
+    }
+}
+
+/// Summary of a garbage-collection scan or deletion pass.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub reachable_objects: usize,
+    pub deleted_objects: usize,
+    pub deleted_bytes: u64,
+    pub skipped_recent_objects: usize,
+    pub deleted_keys: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 /// Stages records and publishes immutable snapshots in a local registry.
 ///
-/// Serialize publication through one external writer per registry directory.
+/// Publication acquires an exclusive advisory lock (`staging/.publish.lock`)
+/// and updates `HEAD` with compare-and-swap semantics.
 pub struct RegistryWriter {
     store: LocalStore,
 }
@@ -144,6 +182,28 @@ impl RegistryWriter {
         .await
     }
 
+    pub async fn stage_remove_model(&self, id: String) -> Result<String> {
+        ensure!(
+            !id.trim().is_empty(),
+            InvalidModelSnafu {
+                id,
+                reason: "model ID is empty",
+            }
+        );
+        self.stage(Staged::RemoveModel { id }).await
+    }
+
+    pub async fn stage_remove_group(&self, id: String) -> Result<String> {
+        ensure!(
+            !id.trim().is_empty(),
+            InvalidModelSnafu {
+                id,
+                reason: "group ID is empty",
+            }
+        );
+        self.stage(Staged::RemoveGroup { id }).await
+    }
+
     async fn stage(&self, record: Staged) -> Result<String> {
         let bytes = serialize("staged record", &record)?;
         let id = blake3(&bytes).to_string();
@@ -156,14 +216,13 @@ impl RegistryWriter {
 
     /// Publish staged records and advance HEAD after verifying the referenced files.
     pub async fn publish(&self) -> Result<Snapshot> {
-        let current = if self.store.exists(HEAD).await.context(StoreSnafu)? {
-            Some(read_head(&self.store).await?)
-        } else {
-            None
-        };
+        let _publish_lock = lock_exclusive(self.store.root().join("staging").join(".publish.lock"))
+            .await
+            .context(StoreSnafu)?;
+        let current = read_head_versioned(&self.store).await?;
         let mut models = Vec::<ModelRecord>::new();
         let mut groups = Vec::<GroupRecord>::new();
-        if let Some((_, parent, _)) = &current {
+        if let Some((_, parent, _, _)) = &current {
             let reader =
                 SnapshotReader::from_snapshot(Arc::new(self.store.clone()), parent.clone());
             models = reader.models().await?;
@@ -182,11 +241,21 @@ impl RegistryWriter {
         let mut staged = staged_paths(self.store.root()).await?;
         staged.sort();
         let published_at = Some(jiff::Timestamp::now());
-        let mut changed = false;
+        let mut additions = Vec::new();
+        let mut removed_models = Vec::new();
+        let mut removed_groups = Vec::new();
         for path in &staged {
             let bytes = tokio::fs::read(path).await.context(IoSnafu { path })?;
             let key = path.display().to_string();
             match decode::<Staged>(&key, &bytes)? {
+                Staged::RemoveModel { id } => removed_models.push(id),
+                Staged::RemoveGroup { id } => removed_groups.push(id),
+                entry => additions.push(entry),
+            }
+        }
+        let mut changed = false;
+        for entry in additions {
+            match entry {
                 Staged::Model { mut record } => {
                     match model_ids.get(&record.id) {
                         Some(index)
@@ -225,10 +294,34 @@ impl RegistryWriter {
                     record.published_at = published_at;
                     groups.push(record);
                 }
+                Staged::RemoveModel { .. } | Staged::RemoveGroup { .. } => unreachable!(),
             }
             changed = true;
         }
-        if !changed && let Some((_, snapshot, _)) = current {
+        if !removed_models.is_empty() {
+            let mut to_remove = HashSet::new();
+            for id in removed_models {
+                ensure!(model_ids.contains_key(&id), NotFoundSnafu { id });
+                to_remove.insert(id);
+            }
+            models.retain(|record| !to_remove.contains(&record.id));
+            model_ids = models
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (row.id.clone(), i))
+                .collect();
+            changed = true;
+        }
+        if !removed_groups.is_empty() {
+            let mut to_remove = HashSet::new();
+            for id in removed_groups {
+                ensure!(group_ids.contains_key(&id), NotFoundSnafu { id });
+                to_remove.insert(id);
+            }
+            groups.retain(|record| !to_remove.contains(&record.id));
+            changed = true;
+        }
+        if !changed && let Some((_, snapshot, _, _)) = current {
             clear_staged(staged).await?;
             return Ok(snapshot);
         }
@@ -327,8 +420,10 @@ impl RegistryWriter {
             published_at,
             sequence: current
                 .as_ref()
-                .map_or(1, |(_, snapshot, _)| snapshot.sequence + 1),
-            parent: current.as_ref().map(|(head, _, _)| head.snapshot.clone()),
+                .map_or(1, |(_, snapshot, _, _)| snapshot.sequence + 1),
+            parent: current
+                .as_ref()
+                .map(|(head, _, _, _)| head.snapshot.clone()),
             model_catalog: self.save_catalog(CatalogTable::Models, &model_rows).await?,
             model_files_catalog: self
                 .save_catalog(CatalogTable::ModelFiles, &file_rows)
@@ -343,11 +438,15 @@ impl RegistryWriter {
             .await
             .context(StoreSnafu)?;
         let head = Head::new(&snapshot, reference);
-        let previous = current.as_ref().map(|(head, _, _)| head);
+        let previous = current.as_ref().map(|(head, _, _, _)| head);
+        let condition = match &current {
+            None => CasCondition::CreateOnly,
+            Some((_, _, _, version)) => CasCondition::Matches(version.clone()),
+        };
         let files = publication_delta(&self.store, &head, previous).await?;
         verify_publication_files(&self.store, &files).await?;
         self.store
-            .put_mutable(HEAD, &serialize(HEAD, &head)?)
+            .put_mutable_cas(HEAD, &serialize(HEAD, &head)?, &condition)
             .await
             .context(StoreSnafu)?;
         clear_staged(staged).await?;
@@ -408,6 +507,117 @@ impl RegistryWriter {
         sync_store_with_progress(&self.store, target, progress).await?;
         Ok(())
     }
+
+    /// Collapse snapshot history into a single verified root snapshot so older
+    /// snapshots and removed blobs become eligible for [`Self::gc`].
+    pub async fn compact(&self) -> Result<Snapshot> {
+        let _publish_lock = lock_exclusive(self.store.root().join("staging").join(".publish.lock"))
+            .await
+            .context(StoreSnafu)?;
+        compact_store(&self.store).await
+    }
+
+    /// Remove unreachable snapshots, catalogs, and managed blobs from the local registry.
+    pub async fn gc(&self, options: GcOptions) -> Result<GcReport> {
+        let _publish_lock = lock_exclusive(self.store.root().join("staging").join(".publish.lock"))
+            .await
+            .context(StoreSnafu)?;
+        gc_store(&self.store, options).await
+    }
+}
+
+/// Collapse the snapshot history of any [`ObjectStore`] into a single verified root
+/// snapshot (`sequence: 1, parent: None`) using CAS on `HEAD`.
+pub async fn compact_store(store: &dyn ObjectStore) -> Result<Snapshot> {
+    let Some((_, current, _, version)) = read_head_versioned(store).await? else {
+        return Err(ReadError::NoSnapshot.into());
+    };
+    if current.parent.is_none() && current.sequence == 1 {
+        return Ok(current);
+    }
+    let compacted = Snapshot {
+        snapshot_id: uuid::Uuid::new_v4().to_string(),
+        sequence: 1,
+        published_at: Some(jiff::Timestamp::now()),
+        parent: None,
+        model_catalog: current.model_catalog.clone(),
+        model_files_catalog: current.model_files_catalog.clone(),
+        groups: current.groups.clone(),
+        managed_blobs: current.managed_blobs.clone(),
+    };
+    let bytes = serialize("snapshot", &compacted)?;
+    let reference = FileRef::new(&bytes);
+    store
+        .put_immutable(&snapshot_key(&reference), &bytes)
+        .await
+        .context(StoreSnafu)?;
+    load_snapshot(store, &reference, 1).await?;
+    for table in [
+        CatalogTable::Models,
+        CatalogTable::ModelFiles,
+        CatalogTable::Groups,
+    ] {
+        let table_ref = table.reference(&compacted);
+        load_verified(store, &catalog_key(table, table_ref), table_ref).await?;
+    }
+    for blob in &compacted.managed_blobs {
+        let key = blob_key(&blob.digest);
+        ensure!(
+            store.exists(&key).await.context(StoreSnafu)?,
+            MissingBlobSnafu { key }
+        );
+    }
+    let head = Head::new(&compacted, reference);
+    store
+        .put_mutable_cas(HEAD, &serialize(HEAD, &head)?, &CasCondition::Matches(version))
+        .await
+        .context(StoreSnafu)?;
+    Ok(compacted)
+}
+
+/// Sweep unreachable objects under `snapshots/`, `catalogs/`, and `blobs/` from a [`GcStore`].
+pub async fn gc_store(store: &dyn GcStore, options: GcOptions) -> Result<GcReport> {
+    let (head, _, _) = read_head(store).await?;
+    let reachable = publication_delta(store, &head, None).await?;
+    let cutoff = if options.min_age.is_zero() {
+        None
+    } else {
+        let grace = jiff::SignedDuration::try_from(options.min_age).unwrap_or(jiff::SignedDuration::MAX);
+        jiff::Timestamp::now().checked_sub(grace).ok()
+    };
+    let mut report = GcReport {
+        dry_run: options.dry_run,
+        reachable_objects: reachable.len(),
+        ..Default::default()
+    };
+    for prefix in ["snapshots", "catalogs", "blobs"] {
+        let objects = store.list_prefix(prefix).await.context(StoreSnafu)?;
+        for object in objects {
+            if reachable.contains_key(&object.key) {
+                continue;
+            }
+            if let Some(cutoff) = cutoff {
+                match object.modified_at {
+                    Some(modified_at) if modified_at > cutoff => {
+                        report.skipped_recent_objects += 1;
+                        continue;
+                    }
+                    None => {
+                        report.skipped_recent_objects += 1;
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+            }
+            if !options.dry_run {
+                store.delete(&object.key).await.context(StoreSnafu)?;
+            }
+            report.deleted_objects += 1;
+            report.deleted_bytes = report.deleted_bytes.saturating_add(object.size);
+            report.deleted_keys.push(object.key);
+        }
+    }
+    Ok(report)
 }
 
 fn blob_reference(reference: FileRef) -> BlobRef {
@@ -431,13 +641,14 @@ async fn sync_store_with_progress(
 ) -> Result<Snapshot> {
     progress.emit(UploadEvent::Preparing);
     let (head, snapshot, head_bytes) = read_head(source).await?;
-    let previous = if target.exists(HEAD).await.context(StoreSnafu)? {
-        Some(read_head(target).await?.0)
-    } else {
-        None
+    let target_head = read_head_versioned(target).await?;
+    let previous = target_head.as_ref().map(|(head, ..)| head);
+    let condition = match &target_head {
+        None => CasCondition::CreateOnly,
+        Some((_, _, _, version)) => CasCondition::Matches(version.clone()),
     };
-    let files = publication_delta(source, &head, previous.as_ref()).await?;
-    if previous.as_ref() == Some(&head) {
+    let files = publication_delta(source, &head, previous).await?;
+    if previous == Some(&head) {
         progress.emit(UploadEvent::Complete);
         return Ok(snapshot);
     }
@@ -468,7 +679,7 @@ async fn sync_store_with_progress(
     }
     progress.emit(UploadEvent::PublishingHead);
     target
-        .put_mutable(HEAD, &head_bytes)
+        .put_mutable_cas(HEAD, &head_bytes, &condition)
         .await
         .context(StoreSnafu)?;
     progress.emit(UploadEvent::Complete);

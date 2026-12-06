@@ -4,7 +4,7 @@ use artim_huggingface::{
     HuggingFaceCheckout, HuggingFaceModelImportSpec, HuggingFaceModelImporter, HuggingFacePublisher,
 };
 use artim_modelscope::{ModelScopeCheckout, ModelScopePublisher, ModelScopeReadStore};
-use artim_writer::{RegistryWriter, UploadEvent, UploadProgress};
+use artim_writer::{GcOptions, RegistryWriter, UploadEvent, UploadProgress};
 
 use artim_reader::{ArtimReader, DownloadEvent, ModelVersion, ModelVersionFilter, ReaderBuilder};
 use schemars::JsonSchema;
@@ -37,6 +37,9 @@ enum Command {
     Add(Add),
     StoreBlob(StoreBlob),
     AddGroup(AddGroup),
+    Remove(Remove),
+    Compact(Compact),
+    Gc(Gc),
     Import(Import),
     ImportHf(ImportHf),
     Publish(Box<Publish>),
@@ -123,6 +126,36 @@ struct StoreBlob {
 struct AddGroup {
     id: String,
     manifest: PathBuf,
+}
+/// Stage removal of a published model or group from the next snapshot
+#[derive(Debug, Args)]
+struct Remove {
+    id: String,
+    /// Remove a model group instead of a model
+    #[usage(long)]
+    group: bool,
+}
+/// Collapse snapshot history into a single root snapshot so removed objects can be garbage-collected
+#[derive(Debug, Args)]
+struct Compact {
+    /// Optional remote S3 target (s3://bucket[/prefix]); defaults to the local registry
+    #[cfg(feature = "s3")]
+    #[usage(long)]
+    target: Option<String>,
+}
+/// Delete unreachable snapshots, catalogs, and managed blobs
+#[derive(Debug, Args)]
+struct Gc {
+    /// Optional remote S3 target (s3://bucket[/prefix]); defaults to the local registry
+    #[cfg(feature = "s3")]
+    #[usage(long)]
+    target: Option<String>,
+    /// Report unreachable objects without deleting them
+    #[usage(long)]
+    dry_run: bool,
+    /// Minimum age in seconds before an unreachable object may be deleted (default: 3600)
+    #[usage(long)]
+    min_age_secs: Option<u64>,
 }
 /// Import models declared by a project `artim.toml`
 #[derive(Debug, Args)]
@@ -726,6 +759,58 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                     .stage_group(command.id, manifest)
                     .await
                     .context(WriterSnafu)?
+            );
+        }
+        Command::Remove(command) => {
+            let id = if command.group {
+                writer
+                    .stage_remove_group(command.id)
+                    .await
+                    .context(WriterSnafu)?
+            } else {
+                writer
+                    .stage_remove_model(command.id)
+                    .await
+                    .context(WriterSnafu)?
+            };
+            println!("{id}");
+        }
+        Command::Compact(command) => {
+            #[cfg(feature = "s3")]
+            let snapshot = if let Some(target) = command.target {
+                let store = artim_core::s3::S3Store::from_env(&target).context(S3Snafu)?;
+                artim_writer::compact_store(&store)
+                    .await
+                    .context(WriterSnafu)?
+            } else {
+                writer.compact().await.context(WriterSnafu)?
+            };
+            #[cfg(not(feature = "s3"))]
+            let snapshot = {
+                let _ = command;
+                writer.compact().await.context(WriterSnafu)?
+            };
+            println!("{} sequence={}", snapshot.snapshot_id, snapshot.sequence);
+        }
+        Command::Gc(command) => {
+            let options = GcOptions {
+                dry_run: command.dry_run,
+                min_age: std::time::Duration::from_secs(command.min_age_secs.unwrap_or(3600)),
+            };
+            #[cfg(feature = "s3")]
+            let report = if let Some(target) = command.target {
+                let store = artim_core::s3::S3Store::from_env(&target).context(S3Snafu)?;
+                artim_writer::gc_store(&store, options)
+                    .await
+                    .context(WriterSnafu)?
+            } else {
+                writer.gc(options).await.context(WriterSnafu)?
+            };
+            #[cfg(not(feature = "s3"))]
+            let report = writer.gc(options).await.context(WriterSnafu)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).context(DocumentSnafu)?
             );
         }
         Command::Import(command) => {

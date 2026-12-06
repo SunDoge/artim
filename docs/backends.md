@@ -66,8 +66,10 @@ artim --registry ./registry publish-s3 s3://my-bucket/artim
 artim sql --from s3://my-bucket/artim "SELECT name, version FROM models"
 ```
 
-Serialize publication through one external writer. Artim uploads and verifies
-immutable files before replacing the remote `HEAD`. A public bucket or CDN can
+Artim uploads and verifies immutable files before updating the remote `HEAD`
+with a conditional PUT (`If-None-Match: *` for the first snapshot, `If-Match`
+on the observed ETag for subsequent updates) so concurrent writers fail with a
+CAS conflict instead of silently clobbering `HEAD`. A public bucket or CDN can
 serve the same keys to the HTTP reader. The S3 integration test is opt-in and
 writes to a unique child prefix of `ARTIM_TEST_S3_TARGET`.
 

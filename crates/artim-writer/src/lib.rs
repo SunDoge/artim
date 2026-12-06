@@ -8,4 +8,4 @@ pub use publication::{
     BackendCapabilities, HeadUpdateCapability, PublicationReceipt, SnapshotPublisher, UploadEvent,
     UploadProgress,
 };
-pub use registry::{Error, RegistryWriter, sync_store};
+pub use registry::{Error, GcOptions, GcReport, RegistryWriter, compact_store, gc_store, sync_store};
