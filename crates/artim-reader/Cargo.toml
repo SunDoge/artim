@@ -23,6 +23,9 @@ snafu.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
 [dev-dependencies]
 artim-writer = { path = "../artim-writer" }
 tokio = { workspace = true, features = ["net"] }

@@ -14,6 +14,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub type ByteReader<'a> = dyn AsyncRead + Unpin + Send + 'a;
 
+/// A lock shared by publication, compaction, and garbage collection.
+pub enum MutationLock {
+    Local(std::fs::File),
+    Conditional(ObjectVersion),
+}
+
+const MUTATION_LOCK: &str = "locks/mutation";
+const UNLOCKED: &[u8] = b"unlocked";
+
 pub async fn hash_reader(reader: &mut ByteReader<'_>, algorithm: Algorithm) -> io::Result<FileRef> {
     copy_hashed(reader, &mut tokio::io::sink(), algorithm).await
 }
@@ -54,6 +63,8 @@ pub enum Error {
     ImmutableConflict { path: PathBuf },
     #[snafu(display("concurrent modification detected for {key}"))]
     CasConflict { key: String },
+    #[snafu(display("registry mutation lock {key} is held; retry after the operation finishes"))]
+    MutationBusy { key: &'static str },
     #[snafu(display("bytes do not match expected digest and size for {key}"))]
     Integrity { key: String },
     #[snafu(display("remote storage operation {operation} failed for {key}"))]
@@ -152,6 +163,10 @@ pub struct StoredObject {
 /// Optional garbage-collection operations supported by enumerable object stores.
 #[async_trait]
 pub trait GcStore: ObjectStore {
+    /// The local root, if the backend also holds staged writer records.
+    fn local_root(&self) -> Option<&Path> {
+        None
+    }
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<StoredObject>, Error>;
     async fn delete(&self, key: &str) -> Result<(), Error>;
 }
@@ -169,6 +184,40 @@ pub trait ObjectStore: ReadStore {
         bytes: &[u8],
         expected: &CasCondition,
     ) -> Result<(), Error>;
+
+    /// The conditional lock has no expiry. Expiry would permit an expired
+    /// owner to resume deleting while a new owner publishes.
+    async fn lock_mutations(&self) -> Result<MutationLock, Error> {
+        let condition = match self.get_versioned(MUTATION_LOCK).await? {
+            None => CasCondition::CreateOnly,
+            Some((bytes, version)) if bytes == UNLOCKED => CasCondition::Matches(version),
+            Some(_) => return MutationBusySnafu { key: MUTATION_LOCK }.fail(),
+        };
+        let owner = uuid::Uuid::new_v4().to_string();
+        match self
+            .put_mutable_cas(MUTATION_LOCK, owner.as_bytes(), &condition)
+            .await
+        {
+            Err(Error::CasConflict { .. }) => {
+                return MutationBusySnafu { key: MUTATION_LOCK }.fail();
+            }
+            result => result?,
+        }
+        match self.get_versioned(MUTATION_LOCK).await? {
+            Some((bytes, version)) if bytes == owner.as_bytes() => {
+                Ok(MutationLock::Conditional(version))
+            }
+            _ => MutationBusySnafu { key: MUTATION_LOCK }.fail(),
+        }
+    }
+
+    async fn unlock_mutations(&self, lock: MutationLock) -> Result<(), Error> {
+        if let MutationLock::Conditional(version) = lock {
+            self.put_mutable_cas(MUTATION_LOCK, UNLOCKED, &CasCondition::Matches(version))
+                .await?;
+        }
+        Ok(())
+    }
 
     /// Store a stream only if it matches its expected digest and size.
     /// Buffered stores may use this default implementation.
@@ -384,6 +433,11 @@ impl ReadStore for LocalStore {
 
 #[async_trait]
 impl ObjectStore for LocalStore {
+    async fn lock_mutations(&self) -> Result<MutationLock, Error> {
+        lock_exclusive(self.root.join("staging").join(".publish.lock"))
+            .await
+            .map(MutationLock::Local)
+    }
     async fn put_immutable(&self, key: &str, bytes: &[u8]) -> Result<(), Error> {
         let path = self.path(key);
         if tokio::fs::try_exists(&path).await.context(IoSnafu {
@@ -464,6 +518,10 @@ fn cas_lock_path(path: &Path, root: &Path) -> PathBuf {
 
 #[async_trait]
 impl GcStore for LocalStore {
+    fn local_root(&self) -> Option<&Path> {
+        Some(&self.root)
+    }
+
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<StoredObject>, Error> {
         let base = self.path(prefix);
         match tokio::fs::metadata(&base).await {

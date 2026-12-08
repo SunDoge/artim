@@ -38,7 +38,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 
 const DEFAULT_ENDPOINT: &str = "https://www.modelscope.cn";
 const DEFAULT_BRANCH: &str = "master";
-const DEFAULT_PREFIX: &str = "refnix";
+const DEFAULT_PREFIX: &str = "artim";
 const COMMIT_BATCH_SIZE: usize = 256;
 const LFS_THRESHOLD: u64 = 64 * 1024;
 

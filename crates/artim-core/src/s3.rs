@@ -502,4 +502,23 @@ mod tests {
         let keys: Vec<_> = blobs.iter().map(|obj| obj.key.as_str()).collect();
         assert_eq!(keys, vec!["blobs/blake3/bbb"]);
     }
+
+    #[tokio::test]
+    async fn independent_s3_clients_share_the_mutation_lock() {
+        let backend = Arc::new(InMemory::new());
+        let publisher = S3Store::from_object_store(backend.clone(), "registry");
+        let collector = S3Store::from_object_store(backend, "registry");
+        let publication = publisher.lock_mutations().await.unwrap();
+        assert!(matches!(
+            collector.lock_mutations().await,
+            Err(StoreError::MutationBusy { .. })
+        ));
+        publisher.unlock_mutations(publication).await.unwrap();
+        let collection = collector.lock_mutations().await.unwrap();
+        assert!(matches!(
+            publisher.lock_mutations().await,
+            Err(StoreError::MutationBusy { .. })
+        ));
+        collector.unlock_mutations(collection).await.unwrap();
+    }
 }

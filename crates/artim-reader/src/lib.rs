@@ -29,11 +29,13 @@ mod group_plan;
 mod installation;
 #[cfg(feature = "sql")]
 pub mod sql;
+#[cfg(feature = "sql")]
+pub mod sql_schema;
 
 pub use artim_core::model_group::{GroupMember, GroupRuntime, ModelGroup};
 pub use group_plan::{
     Error as GroupPlanError, GroupPlan, ListedGroup, PlannedComponent, group_plan,
-    list_model_groups,
+    group_plan_with_cache, list_model_groups,
 };
 pub use installation::{
     Error as InstallationError, INSTALLATION_RECEIPT, InstalledFile, ModelInstallation,
@@ -72,6 +74,9 @@ pub enum Error {
     #[cfg(feature = "sql")]
     #[snafu(display("model catalog SQL failed: {source}"))]
     Sql { source: sql::Error },
+    #[cfg(feature = "sql")]
+    #[snafu(transparent)]
+    SqlSchema { source: sql_schema::Error },
     #[snafu(display("model object {id:?} was not found"))]
     ModelNotFound { id: String },
     #[snafu(transparent)]
@@ -409,7 +414,8 @@ impl ArtimReader {
 
     /// Resolve the group into an exact file plan without requesting artifact blobs.
     pub async fn group_plan(&self, group_id: &str) -> Result<GroupPlan> {
-        Ok(group_plan(&self.reader, group_id).await?)
+        let plan = group_plan(&self.reader, group_id).await?;
+        Ok(group_plan::estimate_download(plan, &self.blob_cache).await)
     }
 
     /// List group manifests in the pinned snapshot without loading artifact files.
@@ -417,25 +423,33 @@ impl ArtimReader {
         Ok(list_model_groups(&self.reader).await?)
     }
 
-    /// Download a group into named component directories using the same resolver as planning.
+    /// Download a group using the same installed paths as the plan.
     pub async fn download_model_group(
         &self,
         group_id: &str,
         destination: impl AsRef<Path>,
     ) -> Result<Vec<DownloadedModel>> {
         let destination = destination.as_ref();
-        let (plan, models) = group_plan::resolve_group(&self.reader, group_id).await?;
+        let (plan, models, mapped) = group_plan::resolve_group(&self.reader, group_id).await?;
         reject_symlink_if_present(destination).await?;
         for part in &plan.components {
-            reject_symlink_if_present(&destination.join(&part.name)).await?;
+            for file in &part.files {
+                ensure_safe_download_path(destination, &file.path, &destination.join(&file.path))
+                    .await?;
+            }
         }
         let _installation_lock = installation::begin(destination).await?;
         let mut installed = Vec::new();
         let mut downloaded = Vec::with_capacity(models.len());
         for (part, model) in plan.components.iter().zip(models) {
-            let member = self
-                .install_model(model, &destination.join(&part.name))
-                .await?;
+            let member = if mapped {
+                let member = self.install_model_files(model, destination).await?;
+                self.emit_model_completed(&member);
+                member
+            } else {
+                self.install_model(model, &destination.join(&part.name))
+                    .await?
+            };
             installed.extend(member.blobs.iter().zip(&part.files).map(|(blob, file)| {
                 InstalledFile {
                     path: file.path.clone(),
@@ -491,20 +505,49 @@ impl ArtimReader {
         model: PreparedModel,
         destination: &Path,
     ) -> Result<DownloadedModel> {
+        let lock = installation::begin(destination).await?;
+        let downloaded = self.install_model_files(model, destination).await?;
+        installation::complete(
+            destination,
+            &ModelInstallation {
+                object_id: downloaded.model.object_id.clone(),
+                snapshot_id: self.snapshot().snapshot_id.clone(),
+                files: downloaded
+                    .model
+                    .files
+                    .iter()
+                    .zip(&downloaded.blobs)
+                    .map(|(file, blob)| InstalledFile {
+                        path: file.path.clone(),
+                        size: blob.size,
+                        digest: blob.digest.clone(),
+                    })
+                    .collect(),
+            },
+        )
+        .await?;
+        drop(lock);
+        self.emit_model_completed(&downloaded);
+        Ok(downloaded)
+    }
+
+    async fn install_model_files(
+        &self,
+        model: PreparedModel,
+        destination: &Path,
+    ) -> Result<DownloadedModel> {
         let PreparedModel {
             metadata,
             files: manifest,
         } = model;
         let id = &metadata.object_id;
         let total_bytes = manifest.iter().map(|file| file.blob.size).sum();
-        let installation_lock = installation::begin(destination).await?;
         self.emit(DownloadEvent::ModelStarted {
             object_id: id.clone(),
             files: manifest.len(),
             total_bytes,
         });
         let mut downloaded = Vec::with_capacity(manifest.len());
-        let mut installed = Vec::with_capacity(manifest.len());
         for file in manifest {
             let relative_path = file.path.to_string_lossy().into_owned();
             self.emit(DownloadEvent::FileStarted {
@@ -523,32 +566,20 @@ impl ArtimReader {
                     file.executable,
                 )
                 .await?;
-            installed.push(InstalledFile {
-                path: relative_path,
-                size: blob.size,
-                digest: blob.digest.clone(),
-            });
             downloaded.push(blob);
         }
-        installation::complete(
-            destination,
-            &ModelInstallation {
-                object_id: id.clone(),
-                snapshot_id: self.snapshot().snapshot_id.clone(),
-                files: installed,
-            },
-        )
-        .await?;
-        drop(installation_lock);
-        self.emit(DownloadEvent::ModelCompleted {
-            object_id: id.clone(),
-            files: downloaded.len(),
-            total_bytes,
-        });
         Ok(DownloadedModel {
             model: metadata,
             blobs: downloaded,
         })
+    }
+
+    fn emit_model_completed(&self, downloaded: &DownloadedModel) {
+        self.emit(DownloadEvent::ModelCompleted {
+            object_id: downloaded.model.object_id.clone(),
+            files: downloaded.blobs.len(),
+            total_bytes: downloaded.model.total_size,
+        });
     }
 
     async fn download_blob_to(
@@ -904,6 +935,12 @@ impl ReaderBuilder {
     pub async fn sql(self, query: &str) -> Result<serde_json::Value> {
         let store = self.http_store()?;
         sql::execute_store(&store, self.snapshot_id.as_deref(), query).await
+    }
+
+    #[cfg(feature = "sql")]
+    pub async fn database_schema(self) -> Result<sql_schema::DatabaseSchema> {
+        let store = self.http_store()?;
+        sql_schema::schema_for_store(&store, self.snapshot_id.as_deref()).await
     }
 
     pub async fn open(self) -> Result<ArtimReader> {

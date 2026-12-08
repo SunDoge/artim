@@ -27,6 +27,7 @@ fn group_manifest(entries: &[(&str, &str)], entrypoint: &str) -> ModelGroup {
         description: Some("Image and text inputs".into()),
         recommended: true,
         features: vec![],
+        preparation_bytes: None,
         members: entries
             .iter()
             .map(|(name, id)| GroupMember {
@@ -34,6 +35,7 @@ fn group_manifest(entries: &[(&str, &str)], entrypoint: &str) -> ModelGroup {
                 model_id: (*id).into(),
                 description: Some(format!("Required {name} component")),
                 entrypoint: Some(entrypoint.into()),
+                install_paths: Default::default(),
             })
             .collect(),
     }
@@ -198,6 +200,21 @@ async fn check_variant_downloads(name: &str, version: &str) {
         .stage_group("group:models".into(), group.clone())
         .await
         .unwrap();
+    let mut mapped = group.clone();
+    mapped.preparation_bytes = Some(4096);
+    for member in &mut mapped.members {
+        member
+            .install_paths
+            .insert("model.onnx".into(), format!("launch/{}.onnx", member.name));
+        member.install_paths.insert(
+            "tokenizer.json".into(),
+            format!("launch/{}-tokenizer.json", member.name),
+        );
+    }
+    registry
+        .stage_group("group:mapped".into(), mapped)
+        .await
+        .unwrap();
     let snapshot = registry.publish().await.unwrap();
     assert_eq!(snapshot.managed_blobs.len(), 3);
     let files_key = format!(
@@ -275,7 +292,14 @@ async fn check_variant_downloads(name: &str, version: &str) {
         plan.total_bytes as usize,
         models[0].1.len() + models[1].1.len() + tokenizer_bytes.len() * 2
     );
-    assert_eq!(reader.model_groups().await.unwrap()[0].manifest, group);
+    assert!(
+        reader
+            .model_groups()
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.manifest == group)
+    );
     let destination = root.path().join("group");
     assert!(!destination.exists());
     let removed = second_blob.with_extension("offline");
@@ -328,6 +352,35 @@ async fn check_variant_downloads(name: &str, version: &str) {
             );
         }
     }
+
+    let mapped = reader.group_plan("group:mapped").await.unwrap();
+    assert_eq!(mapped.preparation_bytes, Some(4096));
+    assert_eq!(
+        mapped.download_bytes,
+        plan.total_bytes - tokenizer_bytes.len() as u64
+    );
+    assert_eq!(mapped.estimated_download_bytes, Some(0));
+    assert_eq!(mapped.components[0].entrypoint, "launch/llm.onnx");
+    let mapped_destination = root.path().join("mapped");
+    let mapped_models = reader
+        .download_model_group("group:mapped", &mapped_destination)
+        .await
+        .unwrap();
+    for (component, model) in mapped.components.iter().zip(mapped_models) {
+        for (file, blob) in component.files.iter().zip(model.blobs) {
+            assert_eq!(mapped_destination.join(&file.path), blob.path);
+            assert!(blob.source_uri.starts_with("cache:"));
+        }
+    }
+    assert_eq!(
+        model_installation(mapped_destination)
+            .await
+            .unwrap()
+            .unwrap()
+            .files
+            .len(),
+        4
+    );
 
     #[cfg(feature = "sql")]
     {

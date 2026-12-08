@@ -85,6 +85,46 @@ fn lists_models_with_properties_and_no_names_or_versions() {
 
 #[cfg(feature = "sql")]
 #[test]
+fn exports_snapshot_database_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let model_path = dir.path().join("model.json");
+    success(&registry, &["init"]);
+    let empty = success(&registry, &["publish"]);
+    let empty_snapshot = empty.split_whitespace().next().unwrap();
+    for (id, fields) in [
+        ("model:a", r#"{"quantization":"Q4","enabled":true}"#),
+        ("model:b", r#"{"quantization":8}"#),
+    ] {
+        write_record(&model_path, id, serde_json::from_str(fields).unwrap(), None);
+        success(&registry, &["add", model_path.to_str().unwrap()]);
+    }
+    success(&registry, &["publish"]);
+    let output = success(&registry, &["schema", "db"]);
+    let db: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(db["version"], 1);
+    let cols = &db["tables"]["models"]["columns"];
+    assert_eq!(
+        cols["quantization"]["types"],
+        serde_json::json!(["integer", "string"])
+    );
+    assert_eq!(cols["enabled"]["optional"], true);
+    assert_eq!(
+        db["tables"]["model_files"]["columns"]["path"]["types"],
+        serde_json::json!(["string"])
+    );
+    let history = success(&registry, &["schema", "db", "--snapshot", empty_snapshot]);
+    let history: serde_json::Value = serde_json::from_str(&history).unwrap();
+    assert_eq!(history["snapshot_id"], empty_snapshot);
+    assert!(
+        history["tables"]["models"]["columns"]
+            .get("quantization")
+            .is_none()
+    );
+}
+
+#[cfg(feature = "sql")]
+#[test]
 #[ignore = "reads public Hugging Face metadata and small Git files"]
 fn imports_huggingface_variants_under_one_checkpoint() {
     let dir = tempfile::tempdir().unwrap();

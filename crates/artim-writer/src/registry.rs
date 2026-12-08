@@ -8,7 +8,7 @@ use artim_core::{
         blob_key, catalog_key, load_snapshot, load_verified, read_head, read_head_versioned,
         snapshot_key,
     },
-    store::{ByteReader, hash_reader, lock_exclusive},
+    store::{ByteReader, hash_reader},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
@@ -62,6 +62,8 @@ pub enum Error {
     StaleSnapshot { id: String },
     #[snafu(display("destination HEAD is outside the source snapshot history"))]
     DivergedHistory,
+    #[snafu(display("GC minimum age is outside the supported timestamp range"))]
+    InvalidGcAge,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -133,6 +135,7 @@ impl RegistryWriter {
 
     /// Write content-addressed bytes and return a reference for a model file.
     pub async fn store_blob(&self, bytes: &[u8]) -> Result<BlobRef> {
+        let _lock = self.store.lock_mutations().await.context(StoreSnafu)?;
         let reference = FileRef::new(bytes);
         self.store
             .put_immutable(&blob_key(&reference.digest), bytes)
@@ -156,6 +159,7 @@ impl RegistryWriter {
         reader: &mut ByteReader<'_>,
         expected: Option<&FileRef>,
     ) -> Result<BlobRef> {
+        let _lock = self.store.lock_mutations().await.context(StoreSnafu)?;
         let reference = self
             .store
             .import_blob(reader, expected)
@@ -205,6 +209,7 @@ impl RegistryWriter {
     }
 
     async fn stage(&self, record: Staged) -> Result<String> {
+        let _lock = self.store.lock_mutations().await.context(StoreSnafu)?;
         let bytes = serialize("staged record", &record)?;
         let id = blake3(&bytes).to_string();
         self.store
@@ -216,9 +221,7 @@ impl RegistryWriter {
 
     /// Publish staged records and advance HEAD after verifying the referenced files.
     pub async fn publish(&self) -> Result<Snapshot> {
-        let _publish_lock = lock_exclusive(self.store.root().join("staging").join(".publish.lock"))
-            .await
-            .context(StoreSnafu)?;
+        let _publish_lock = self.store.lock_mutations().await.context(StoreSnafu)?;
         let current = read_head_versioned(&self.store).await?;
         let mut models = Vec::<ModelRecord>::new();
         let mut groups = Vec::<GroupRecord>::new();
@@ -341,6 +344,17 @@ impl RegistryWriter {
                     }
                 );
             }
+            group
+                .manifest
+                .validate_layout(&group.id, |id| {
+                    models[model_ids[id]]
+                        .model
+                        .files
+                        .iter()
+                        .map(|file| file.path.as_str())
+                        .collect()
+                })
+                .context(GroupManifestSnafu)?;
         }
         let mut model_rows = Vec::new();
         let mut file_rows = Vec::new();
@@ -511,17 +525,11 @@ impl RegistryWriter {
     /// Collapse snapshot history into a single verified root snapshot so older
     /// snapshots and removed blobs become eligible for [`Self::gc`].
     pub async fn compact(&self) -> Result<Snapshot> {
-        let _publish_lock = lock_exclusive(self.store.root().join("staging").join(".publish.lock"))
-            .await
-            .context(StoreSnafu)?;
         compact_store(&self.store).await
     }
 
     /// Remove unreachable snapshots, catalogs, and managed blobs from the local registry.
     pub async fn gc(&self, options: GcOptions) -> Result<GcReport> {
-        let _publish_lock = lock_exclusive(self.store.root().join("staging").join(".publish.lock"))
-            .await
-            .context(StoreSnafu)?;
         gc_store(&self.store, options).await
     }
 }
@@ -529,6 +537,10 @@ impl RegistryWriter {
 /// Collapse the snapshot history of any [`ObjectStore`] into a single verified root
 /// snapshot (`sequence: 1, parent: None`) using CAS on `HEAD`.
 pub async fn compact_store(store: &dyn ObjectStore) -> Result<Snapshot> {
+    with_mutation_lock(store, compact_locked(store)).await
+}
+
+async fn compact_locked(store: &dyn ObjectStore) -> Result<Snapshot> {
     let Some((_, current, _, version)) = read_head_versioned(store).await? else {
         return Err(ReadError::NoSnapshot.into());
     };
@@ -562,14 +574,15 @@ pub async fn compact_store(store: &dyn ObjectStore) -> Result<Snapshot> {
     }
     for blob in &compacted.managed_blobs {
         let key = blob_key(&blob.digest);
-        ensure!(
-            store.exists(&key).await.context(StoreSnafu)?,
-            MissingBlobSnafu { key }
-        );
+        verify_blob(store, &key, blob).await?;
     }
     let head = Head::new(&compacted, reference);
     store
-        .put_mutable_cas(HEAD, &serialize(HEAD, &head)?, &CasCondition::Matches(version))
+        .put_mutable_cas(
+            HEAD,
+            &serialize(HEAD, &head)?,
+            &CasCondition::Matches(version),
+        )
         .await
         .context(StoreSnafu)?;
     Ok(compacted)
@@ -577,13 +590,54 @@ pub async fn compact_store(store: &dyn ObjectStore) -> Result<Snapshot> {
 
 /// Sweep unreachable objects under `snapshots/`, `catalogs/`, and `blobs/` from a [`GcStore`].
 pub async fn gc_store(store: &dyn GcStore, options: GcOptions) -> Result<GcReport> {
+    with_mutation_lock(store, gc_locked(store, options)).await
+}
+
+async fn with_mutation_lock<T>(
+    store: &dyn ObjectStore,
+    operation: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let lock = store.lock_mutations().await.context(StoreSnafu)?;
+    let result = operation.await;
+    let unlock = store.unlock_mutations(lock).await.context(StoreSnafu);
+    let result = result?;
+    unlock?;
+    Ok(result)
+}
+
+async fn gc_locked(store: &dyn GcStore, options: GcOptions) -> Result<GcReport> {
     let (head, _, _) = read_head(store).await?;
-    let reachable = publication_delta(store, &head, None).await?;
+    let mut reachable: HashSet<_> = publication_delta(store, &head, None)
+        .await?
+        .into_keys()
+        .collect();
+    if let Some(root) = store.local_root() {
+        for path in staged_paths(root).await? {
+            let bytes = tokio::fs::read(&path)
+                .await
+                .context(IoSnafu { path: &path })?;
+            if let Staged::Model { record } = decode(&path.to_string_lossy(), &bytes)? {
+                reachable.extend(record.model.files.into_iter().flat_map(|file| {
+                    file.blob
+                        .uris
+                        .into_iter()
+                        .filter(|uri| uri.starts_with("blobs/"))
+                }));
+            }
+        }
+    }
     let cutoff = if options.min_age.is_zero() {
         None
     } else {
-        let grace = jiff::SignedDuration::try_from(options.min_age).unwrap_or(jiff::SignedDuration::MAX);
-        jiff::Timestamp::now().checked_sub(grace).ok()
+        let grace = jiff::SignedDuration::try_from(options.min_age)
+            .ok()
+            .context(InvalidGcAgeSnafu)?;
+        Some(
+            jiff::Timestamp::now()
+                .checked_sub(grace)
+                .ok()
+                .context(InvalidGcAgeSnafu)?,
+        )
     };
     let mut report = GcReport {
         dry_run: options.dry_run,
@@ -593,7 +647,7 @@ pub async fn gc_store(store: &dyn GcStore, options: GcOptions) -> Result<GcRepor
     for prefix in ["snapshots", "catalogs", "blobs"] {
         let objects = store.list_prefix(prefix).await.context(StoreSnafu)?;
         for object in objects {
-            if reachable.contains_key(&object.key) {
+            if reachable.contains(&object.key) {
                 continue;
             }
             if let Some(cutoff) = cutoff {
@@ -635,6 +689,14 @@ pub async fn sync_store(source: &dyn ReadStore, target: &dyn ObjectStore) -> Res
 }
 
 async fn sync_store_with_progress(
+    source: &dyn ReadStore,
+    target: &dyn ObjectStore,
+    progress: &UploadProgress,
+) -> Result<Snapshot> {
+    with_mutation_lock(target, sync_locked(source, target, progress)).await
+}
+
+async fn sync_locked(
     source: &dyn ReadStore,
     target: &dyn ObjectStore,
     progress: &UploadProgress,

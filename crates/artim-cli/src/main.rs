@@ -221,7 +221,7 @@ struct Publish {
     #[usage(long, default = "main")]
     hf_branch: String,
     /// Directory prefix inside the Hugging Face repository
-    #[usage(long, default = "refnix")]
+    #[usage(long, default = "artim")]
     hf_prefix: String,
     /// HTTP(S) proxy URL used for Hugging Face API traffic
     #[usage(long)]
@@ -242,7 +242,7 @@ struct Publish {
     #[usage(long, default = "master")]
     ms_branch: String,
     /// Directory prefix inside the ModelScope repository
-    #[usage(long, default = "refnix")]
+    #[usage(long, default = "artim")]
     ms_prefix: String,
     /// HTTP(S) proxy URL used for ModelScope API traffic
     #[usage(long)]
@@ -262,7 +262,7 @@ struct SyncHf {
     destination: PathBuf,
     #[usage(long, default = "main")]
     revision: String,
-    #[usage(long, default = "refnix")]
+    #[usage(long, default = "artim")]
     prefix: String,
     #[usage(long)]
     proxy: Option<String>,
@@ -276,7 +276,7 @@ struct SyncMs {
     destination: PathBuf,
     #[usage(long, default = "master")]
     revision: String,
-    #[usage(long, default = "refnix")]
+    #[usage(long, default = "artim")]
     prefix: String,
     #[usage(long)]
     proxy: Option<String>,
@@ -482,6 +482,18 @@ struct SchemaCommand {
     /// Write to this path instead of standard output
     #[usage(long)]
     output: Option<PathBuf>,
+    /// Remote registry for the database schema
+    #[cfg(feature = "sql")]
+    #[usage(long)]
+    from: Option<String>,
+    /// Snapshot to describe when exporting the database schema
+    #[cfg(feature = "sql")]
+    #[usage(long)]
+    snapshot: Option<String>,
+    /// HTTP(S) proxy when exporting a remote database schema
+    #[cfg(feature = "sql")]
+    #[usage(long)]
+    proxy: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -490,6 +502,9 @@ enum SchemaKind {
     Manifest,
     /// JSON Schema for `.artim/config.toml`
     Config,
+    /// Export the tables and columns available in a registry snapshot
+    #[cfg(feature = "sql")]
+    Db,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -837,6 +852,7 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
             let cache = command.cache.or(settings.hf_cache.clone());
             let token = std::env::var("HF_TOKEN").ok();
             let mut imported = Vec::new();
+            let mut hf_indexes = HashMap::new();
             for model in manifest.models {
                 if !selected.is_empty() && !selected.contains_key(model.name.as_str()) {
                     continue;
@@ -928,7 +944,7 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                 let source = parse_huggingface_source(&model.source)?;
                 ensure!(!model.managed, UnsupportedManagedSourceSnafu);
                 let mut importer =
-                    HuggingFaceModelImporter::new(source.repository).revision(source.revision);
+                    HuggingFaceModelImporter::new(&source.repository).revision(&source.revision);
                 if let Some(token) = &token {
                     importer = importer.token(token);
                 }
@@ -973,18 +989,27 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
                         },
                     );
                 }
+                let index = match hf_indexes.entry(source) {
+                    std::collections::hash_map::Entry::Occupied(index) => index.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(index) => {
+                        index.insert(importer.load_index().await.context(HuggingFaceSnafu)?)
+                    }
+                };
                 let result = importer
-                    .import_model(HuggingFaceModelImportSpec {
-                        object_id: object_id.clone(),
-                        name: model.name,
-                        version: model.version,
-                        precision: model.precision.unwrap_or_default(),
-                        framework: model.framework.unwrap_or_default(),
-                        description: model.description.unwrap_or_default(),
-                        release_notes: model.release_notes.unwrap_or_default(),
-                        files: model.files,
-                        ..Default::default()
-                    })
+                    .import_model_from_index(
+                        HuggingFaceModelImportSpec {
+                            object_id: object_id.clone(),
+                            name: model.name,
+                            version: model.version,
+                            precision: model.precision.unwrap_or_default(),
+                            framework: model.framework.unwrap_or_default(),
+                            description: model.description.unwrap_or_default(),
+                            release_notes: model.release_notes.unwrap_or_default(),
+                            files: model.files,
+                            ..Default::default()
+                        },
+                        index,
+                    )
                     .await
                     .context(HuggingFaceSnafu)?;
                 let object = into_model_document(result.object, extra, schema)?;
@@ -1457,6 +1482,16 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
             let bytes = match command.kind {
                 SchemaKind::Manifest => json_schema::<ProjectManifest>("manifest")?,
                 SchemaKind::Config => json_schema::<Settings>("configuration")?,
+                #[cfg(feature = "sql")]
+                SchemaKind::Db => {
+                    let schema =
+                        database_schema(&command, &registry_root, registry_explicit, &settings)
+                            .await?;
+                    let mut bytes = serde_json::to_vec_pretty(&schema)
+                        .context(SchemaSerializeSnafu { kind: "database" })?;
+                    bytes.push(b'\n');
+                    bytes
+                }
             };
             write_schema(&bytes, command.output.as_deref()).await?;
         }
@@ -1486,6 +1521,64 @@ async fn pull_by_id(
         );
         Ok(())
     }
+}
+
+#[cfg(feature = "sql")]
+async fn database_schema(
+    command: &SchemaCommand,
+    registry_root: &Path,
+    registry_explicit: bool,
+    settings: &Settings,
+) -> Result<artim_reader::sql_schema::DatabaseSchema, Error> {
+    use artim_reader::sql_schema::schema_for_store;
+    let url = command.from.as_deref().or({
+        if registry_explicit {
+            None
+        } else {
+            settings.registry_url.as_deref()
+        }
+    });
+    let snapshot = command.snapshot.as_deref();
+    let Some(url) = url else {
+        let store = artim_core::LocalStore::new(registry_root);
+        return schema_for_store(&store, snapshot)
+            .await
+            .context(ReaderSnafu);
+    };
+    #[cfg(feature = "s3")]
+    if url.starts_with("s3://") {
+        let store = artim_core::s3::S3Store::from_env(url).context(S3Snafu)?;
+        return schema_for_store(&store, snapshot)
+            .await
+            .context(ReaderSnafu);
+    }
+    let proxy = command.proxy.as_ref().or(settings.reader_proxy.as_ref());
+    if let Some(source) = url.strip_prefix("ms://") {
+        let store = open_modelscope_store(
+            source,
+            settings.reader_cache.clone(),
+            proxy.cloned(),
+            std::env::var("MODELSCOPE_API_TOKEN").ok(),
+        )
+        .await?;
+        return schema_for_store(&store, snapshot)
+            .await
+            .context(ReaderSnafu);
+    }
+    let mut builder = ReaderBuilder::new(url);
+    if let Some(snapshot) = snapshot {
+        builder = builder.snapshot(snapshot);
+    }
+    if let Some(cache) = &settings.reader_cache {
+        builder = builder.cache_dir(cache);
+    }
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(proxy);
+    }
+    if let Ok(token) = std::env::var("ARTIM_BEARER_TOKEN") {
+        builder = builder.bearer_token(token);
+    }
+    builder.database_schema().await.context(ReaderSnafu)
 }
 
 fn print_model_installation(
@@ -1574,10 +1667,13 @@ async fn print_group_info(
     } else {
         let reader = reader(registry_root, source.snapshot.as_deref()).await?;
         if let Some(id) = group_id {
-            let plan = artim_reader::group_plan(&reader, id)
-                .await
-                .map_err(artim_reader::Error::from)
-                .context(ReaderSnafu)?;
+            let cache = source.cache.as_deref().or(settings.reader_cache.as_deref());
+            let plan = match cache {
+                Some(cache) => artim_reader::group_plan_with_cache(&reader, id, cache).await,
+                None => artim_reader::group_plan(&reader, id).await,
+            }
+            .map_err(artim_reader::Error::from)
+            .context(ReaderSnafu)?;
             print_json(&plan, source.json)
         } else {
             let groups = artim_reader::list_model_groups(&reader)
@@ -1820,6 +1916,7 @@ const fn default_manifest_schema() -> u32 {
     1
 }
 
+#[derive(Eq, PartialEq, Hash)]
 struct HuggingFaceSource {
     repository: String,
     revision: String,
@@ -2043,6 +2140,14 @@ mod tests {
         };
         assert_eq!(command.repository, "owner/model");
         assert_eq!(command.destination, Path::new("./registry"));
+        assert_eq!(command.prefix, "artim");
+
+        let args = ["publish"].map(std::ffi::OsStr::new);
+        let Command::Publish(command) = App::parse_from(&args).unwrap().command else {
+            panic!("expected publish command");
+        };
+        assert_eq!(command.hf_prefix, "artim");
+        assert_eq!(command.ms_prefix, "artim");
 
         for flag in [
             "--modelscope-repo",

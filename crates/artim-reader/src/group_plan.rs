@@ -1,6 +1,10 @@
 use crate::{GroupRuntime, ModelFile, ModelGroup, PreparedModel, SnapshotReader, prepare_model};
 use serde::Serialize;
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -25,6 +29,13 @@ pub enum Error {
         component: String,
         path: String,
     },
+    #[snafu(display("invalid layout for group {id:?}: {source}"))]
+    Layout {
+        id: String,
+        source: artim_core::model_group::Error,
+    },
+    #[snafu(display("file sizes overflow for group {id:?}"))]
+    SizeOverflow { id: String },
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -49,6 +60,11 @@ pub struct GroupPlan {
     pub features: Vec<String>,
     /// Sum of installed file sizes before accounting for shared cache hits.
     pub total_bytes: u64,
+    /// Bytes for distinct blobs with an empty cache.
+    pub download_bytes: u64,
+    /// Estimated network bytes after accounting for files present in the local cache.
+    pub estimated_download_bytes: Option<u64>,
+    pub preparation_bytes: Option<u64>,
     pub components: Vec<PlannedComponent>,
 }
 
@@ -89,29 +105,60 @@ pub async fn list_model_groups(reader: &SnapshotReader) -> Result<Vec<ListedGrou
 }
 
 pub async fn group_plan(reader: &SnapshotReader, group_id: &str) -> Result<GroupPlan> {
-    let (plan, _) = resolve_group(reader, group_id).await?;
+    let (plan, _, _) = resolve_group(reader, group_id).await?;
     Ok(plan)
+}
+
+/// Estimate download bytes from cache metadata without opening any artifact.
+pub async fn group_plan_with_cache(
+    reader: &SnapshotReader,
+    group_id: &str,
+    cache_dir: &Path,
+) -> Result<GroupPlan> {
+    let plan = group_plan(reader, group_id).await?;
+    Ok(estimate_download(plan, &crate::blob_cache::BlobCache::new(cache_dir)).await)
+}
+
+pub(crate) async fn estimate_download(
+    mut plan: GroupPlan,
+    cache: &crate::blob_cache::BlobCache,
+) -> GroupPlan {
+    let mut seen = HashSet::new();
+    let mut estimated = plan.download_bytes;
+    for file in plan
+        .components
+        .iter()
+        .flat_map(|component| &component.files)
+    {
+        if seen.insert((&file.digests[0], file.size)) {
+            for digest in file.digests.iter().filter_map(|digest| digest.parse().ok()) {
+                if cache.contains_size(&digest, file.size).await {
+                    estimated -= file.size;
+                    break;
+                }
+            }
+        }
+    }
+    plan.estimated_download_bytes = Some(estimated);
+    plan
 }
 
 pub(crate) async fn resolve_group(
     reader: &SnapshotReader,
     group_id: &str,
-) -> Result<(GroupPlan, Vec<PreparedModel>)> {
+) -> Result<(GroupPlan, Vec<PreparedModel>, bool)> {
     let group = read_group(reader, group_id).await?;
-    let mut plan = GroupPlan {
-        group_id: group_id.into(),
-        snapshot_id: reader.snapshot().snapshot_id.clone(),
-        mode: group.mode,
-        runtime: group.runtime,
-        quantization: group.quantization,
-        description: group.description,
-        recommended: group.recommended,
-        features: group.features,
-        total_bytes: 0,
-        components: Vec::with_capacity(group.members.len()),
-    };
+    let mapped = group
+        .members
+        .iter()
+        .any(|member| !member.install_paths.is_empty());
+    let mut components = Vec::with_capacity(group.members.len());
     let mut models = Vec::with_capacity(group.members.len());
-    for member in group.members {
+    let mut total_bytes = 0_u64;
+    let mut download_bytes = 0_u64;
+    let mut blobs = HashSet::new();
+    let mut source_paths = HashMap::new();
+    for member in &group.members {
         let object = reader
             .get(&member.model_id)
             .await
@@ -120,36 +167,113 @@ pub(crate) async fn resolve_group(
                 group_id,
                 model_id: &member.model_id,
             })?;
-        let model = prepare_model(&object).context(PrepareModelSnafu {
+        let mut model = prepare_model(&object).context(PrepareModelSnafu {
             group_id,
             model_id: &member.model_id,
         })?;
+        let source_files = object
+            .model
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        source_paths.insert(member.model_id.as_str(), source_files);
         let mut files = model.metadata.files.clone();
         ensure!(
             member.includes_entrypoint(files.iter().map(|file| file.path.as_str())),
             GroupEntrypointSnafu {
                 group_id,
                 component: &member.name,
-                path: member.entrypoint.unwrap_or_default(),
+                path: member.entrypoint.as_deref().unwrap_or_default(),
             }
         );
-        let entrypoint = if let Some(path) = member.entrypoint {
-            format!("{}/{path}", member.name)
+        let entrypoint = if !mapped {
+            member
+                .entrypoint
+                .as_ref()
+                .map_or_else(|| member.name.clone(), |path| member.installed_path(path))
         } else {
-            member.name.clone()
+            mapped_entrypoint(member, &files)
         };
-        for file in &mut files {
-            file.path = format!("{}/{}", member.name, file.path);
+        for (file, manifest) in files.iter_mut().zip(&mut model.files) {
+            file.path = member.installed_path(&file.path);
+            if mapped {
+                manifest.path = file.path.clone().into();
+            }
+            if blobs.insert((file.digests[0].clone(), file.size)) {
+                download_bytes = download_bytes
+                    .checked_add(file.size)
+                    .context(SizeOverflowSnafu { id: group_id })?;
+            }
         }
-        plan.total_bytes += model.metadata.total_size;
-        plan.components.push(PlannedComponent {
-            name: member.name,
-            model_id: member.model_id,
-            description: member.description,
+        if mapped {
+            model.metadata.files.clone_from(&files);
+        }
+        total_bytes = total_bytes
+            .checked_add(model.metadata.total_size)
+            .context(SizeOverflowSnafu { id: group_id })?;
+        components.push(PlannedComponent {
+            name: member.name.clone(),
+            model_id: member.model_id.clone(),
+            description: member.description.clone(),
             entrypoint,
             files,
         });
         models.push(model);
     }
-    Ok((plan, models))
+    group
+        .validate_layout(group_id, |id| {
+            source_paths[id].iter().map(String::as_str).collect()
+        })
+        .context(LayoutSnafu { id: group_id })?;
+    let plan = GroupPlan {
+        group_id: group_id.into(),
+        snapshot_id: reader.snapshot().snapshot_id.clone(),
+        mode: group.mode,
+        runtime: group.runtime,
+        quantization: group.quantization,
+        description: group.description,
+        recommended: group.recommended,
+        features: group.features,
+        total_bytes,
+        download_bytes,
+        estimated_download_bytes: None,
+        preparation_bytes: group.preparation_bytes,
+        components,
+    };
+    Ok((plan, models, mapped))
+}
+
+fn mapped_entrypoint(member: &artim_core::model_group::GroupMember, files: &[ModelFile]) -> String {
+    let source = member.entrypoint.as_deref();
+    if let Some(file) = source.filter(|path| files.iter().any(|file| file.path == *path)) {
+        return member.installed_path(file);
+    }
+    let mut paths = files
+        .iter()
+        .filter(|file| {
+            source.is_none_or(|path| {
+                file.path
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+        })
+        .map(|file| member.installed_path(&file.path));
+    let Some(first) = paths.next() else {
+        return ".".into();
+    };
+    let mut directory = Path::new(&first).parent().unwrap_or(Path::new(""));
+    for path in paths {
+        while !Path::new(&path)
+            .parent()
+            .is_some_and(|parent| parent.starts_with(directory))
+        {
+            directory = directory.parent().unwrap_or(Path::new(""));
+        }
+    }
+    if directory.as_os_str().is_empty() {
+        ".".into()
+    } else {
+        directory.to_string_lossy().replace('\\', "/")
+    }
 }

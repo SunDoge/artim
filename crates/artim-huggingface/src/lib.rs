@@ -18,7 +18,7 @@ use hf_hub::{
 
 use reqwest::{
     StatusCode,
-    header::{AUTHORIZATION, CONTENT_LENGTH, ETAG, HeaderMap, HeaderValue, USER_AGENT},
+    header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT},
 };
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{
@@ -31,7 +31,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
 
 const DEFAULT_BRANCH: &str = "main";
-const DEFAULT_PREFIX: &str = "refnix";
+const DEFAULT_PREFIX: &str = "artim";
 pub const MAX_LICENSE_BYTES: usize = 1024 * 1024;
 const MAX_INLINE_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -52,14 +52,6 @@ pub enum Error {
     },
     #[snafu(display("Hugging Face returned HTTP {status} for imported file {path:?}"))]
     ImportHttpStatus { path: String, status: StatusCode },
-    #[snafu(display("Hugging Face response for {path:?} has no {header} header"))]
-    MissingImportHeader { path: String, header: &'static str },
-    #[snafu(display("Hugging Face response for {path:?} has invalid {header} header {value:?}"))]
-    InvalidImportHeader {
-        path: String,
-        header: &'static str,
-        value: String,
-    },
     #[snafu(display("HF_TOKEN cannot be represented as an HTTP Authorization header"))]
     InvalidTokenHeader {
         source: reqwest::header::InvalidHeaderValue,
@@ -115,15 +107,14 @@ pub enum Error {
     InvalidImportPath { path: String, reason: String },
     #[snafu(display("Hugging Face repository does not contain {path:?} at commit {commit}"))]
     ImportPathMissing { path: String, commit: String },
-    #[snafu(display("Hugging Face path {path:?} is not a file at commit {commit}"))]
-    ImportPathNotFile { path: String, commit: String },
-    #[snafu(display(
-        "Hugging Face file {path:?} resolved to commit {actual}, expected pinned commit {expected}"
-    ))]
-    ImportRevisionChanged {
-        path: String,
-        expected: String,
-        actual: String,
+    #[snafu(display("Hugging Face import index belongs to a different repository or revision"))]
+    WrongImportIndex,
+    #[snafu(display("Hugging Face did not report a size for {path:?}"))]
+    MissingImportSize { path: String },
+    #[snafu(display("invalid Hugging Face file index for {repository:?}: {source}"))]
+    ImportIndexJson {
+        repository: String,
+        source: serde_json::Error,
     },
     #[snafu(display("Hugging Face file {path:?} has neither an LFS SHA-256 nor a Git blob ID"))]
     MissingLfsMetadata { path: String },
@@ -262,12 +253,34 @@ pub struct HuggingFaceModelImport {
     pub object: ModelRecord,
 }
 
-#[derive(Clone, Debug)]
-struct ImportedFileMetadata {
-    filename: String,
-    etag: String,
-    commit_hash: String,
-    file_size: u64,
+/// Metadata pinned once for a collection of model imports from the same source.
+pub struct HuggingFaceImportIndex {
+    repository: String,
+    revision: String,
+    commit: String,
+    files: HashMap<String, ImportSibling>,
+    inline_digests: HashMap<String, ContentHash>,
+}
+
+#[derive(serde::Deserialize)]
+struct ImportRepositoryInfo {
+    sha: String,
+    siblings: Vec<ImportSibling>,
+}
+
+#[derive(serde::Deserialize)]
+struct ImportSibling {
+    rfilename: String,
+    size: Option<u64>,
+    #[serde(rename = "blobId")]
+    blob_id: Option<String>,
+    lfs: Option<ImportLfs>,
+}
+
+#[derive(serde::Deserialize)]
+struct ImportLfs {
+    size: Option<u64>,
+    sha256: Option<String>,
 }
 
 struct ImportedFile {
@@ -276,29 +289,43 @@ struct ImportedFile {
     digest: ContentHash,
 }
 
-impl ImportedFileMetadata {
-    fn linked_digest(&self) -> Result<Option<ContentHash>> {
-        match self.etag.len() {
-            64 => ContentHash::parse_hex(Algorithm::Sha256, &self.etag)
-                .map(Some)
-                .context(InvalidLfsDigestSnafu {
-                    path: &self.filename,
-                }),
-            40 if self.etag.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+impl ImportSibling {
+    fn size_and_digest(&self) -> Result<(u64, Option<ContentHash>)> {
+        let path = self.rfilename.as_str();
+        let size = self
+            .size
+            .or_else(|| self.lfs.as_ref().and_then(|lfs| lfs.size))
+            .context(MissingImportSizeSnafu { path })?;
+        if let Some(lfs) = &self.lfs {
+            if let Some(lfs_size) = lfs.size {
                 ensure!(
-                    self.file_size <= MAX_INLINE_IMPORT_BYTES,
-                    InlineImportTooLargeSnafu {
-                        path: &self.filename,
-                        size: self.file_size,
+                    size == lfs_size,
+                    InconsistentLfsSizeSnafu {
+                        path,
+                        tree_size: size,
+                        lfs_size
                     }
                 );
-                Ok(None)
             }
-            _ => MissingLfsMetadataSnafu {
-                path: &self.filename,
-            }
-            .fail(),
+            let hash = lfs
+                .sha256
+                .as_deref()
+                .context(MissingLfsMetadataSnafu { path })?;
+            let digest = ContentHash::parse_hex(Algorithm::Sha256, hash)
+                .context(InvalidLfsDigestSnafu { path })?;
+            return Ok((size, Some(digest)));
         }
+        ensure!(
+            self.blob_id.as_deref().is_some_and(
+                |oid| oid.len() == 40 && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+            ),
+            MissingLfsMetadataSnafu { path }
+        );
+        ensure!(
+            size <= MAX_INLINE_IMPORT_BYTES,
+            InlineImportTooLargeSnafu { path, size }
+        );
+        Ok((size, None))
     }
 }
 
@@ -589,12 +616,84 @@ impl HuggingFaceModelImporter {
         self
     }
 
+    pub async fn load_index(&self) -> Result<HuggingFaceImportIndex> {
+        let (owner, name) = split_repo_id(&self.repository_id)?;
+        let mut url = reqwest::Url::parse("https://huggingface.co/")
+            .expect("the Hugging Face endpoint is a valid base URL");
+        url.path_segments_mut()
+            .expect("the Hugging Face endpoint is hierarchical")
+            .pop_if_empty()
+            .extend([
+                "api",
+                "models",
+                owner,
+                name,
+                "revision",
+                self.revision.as_str(),
+            ]);
+        url.query_pairs_mut().append_pair("blobs", "true");
+        let client = build_import_client(self.token.as_deref(), self.proxy.as_deref())?;
+        let response = client.get(url).send().await.context(ImportHttpSnafu {
+            operation: "loading a repository file index",
+            path: &self.repository_id,
+        })?;
+        let status = response.status();
+        ensure!(
+            status.is_success(),
+            ImportHttpStatusSnafu {
+                path: &self.repository_id,
+                status
+            }
+        );
+        let bytes = response.bytes().await.context(ImportHttpSnafu {
+            operation: "reading the repository file index",
+            path: &self.repository_id,
+        })?;
+        let info: ImportRepositoryInfo =
+            serde_json::from_slice(&bytes).context(ImportIndexJsonSnafu {
+                repository: &self.repository_id,
+            })?;
+        ensure!(
+            info.sha.len() == 40 && info.sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            MissingRevisionSnafu {
+                branch: &self.revision
+            }
+        );
+        let files = info
+            .siblings
+            .into_iter()
+            .map(|file| (file.rfilename.clone(), file))
+            .collect();
+        Ok(HuggingFaceImportIndex {
+            repository: self.repository_id.clone(),
+            revision: self.revision.clone(),
+            commit: info.sha,
+            files,
+            inline_digests: HashMap::new(),
+        })
+    }
+
     pub async fn import_model(
         &self,
         specification: HuggingFaceModelImportSpec,
     ) -> Result<HuggingFaceModelImport> {
-        let (owner, name) = split_repo_id(&self.repository_id)?;
         validate_import_spec(&specification, self.strip_prefix.as_deref())?;
+        let mut index = self.load_index().await?;
+        self.import_model_from_index(specification, &mut index)
+            .await
+    }
+
+    pub async fn import_model_from_index(
+        &self,
+        specification: HuggingFaceModelImportSpec,
+        index: &mut HuggingFaceImportIndex,
+    ) -> Result<HuggingFaceModelImport> {
+        validate_import_spec(&specification, self.strip_prefix.as_deref())?;
+        ensure!(
+            self.repository_id == index.repository && self.revision == index.revision,
+            WrongImportIndexSnafu
+        );
+        let (owner, name) = split_repo_id(&self.repository_id)?;
         let mut file_licenses = HashMap::<String, Vec<LicenseDocument>>::new();
         let mut model_licenses = Vec::new();
         let mut remaining = MAX_LICENSE_BYTES;
@@ -627,33 +726,18 @@ impl HuggingFaceModelImporter {
             self.cache_dir.as_deref(),
         )?;
         let repository = client.model(owner, name);
-        let info = repository
-            .info()
-            .revision(self.revision.clone())
-            .send()
-            .await
-            .context(HubSnafu {
-                operation: "resolving model import revision",
-            })?;
-        let commit_oid = info.sha.context(MissingRevisionSnafu {
-            branch: &self.revision,
-        })?;
-        let metadata_client = build_import_client(self.token.as_deref(), self.proxy.as_deref())?;
+        let commit_oid = index.commit.clone();
         let mut entries = Vec::with_capacity(specification.files.len());
         for path in &specification.files {
-            let metadata =
-                read_import_metadata(&metadata_client, &self.repository_id, &commit_oid, path)
-                    .await?;
-            ensure!(
-                metadata.commit_hash == commit_oid,
-                ImportRevisionChangedSnafu {
-                    path,
-                    expected: &commit_oid,
-                    actual: metadata.commit_hash,
-                }
-            );
-            let digest = if let Some(digest) = metadata.linked_digest()? {
+            let metadata = index.files.get(path).context(ImportPathMissingSnafu {
+                path,
+                commit: &commit_oid,
+            })?;
+            let (size, digest) = metadata.size_and_digest()?;
+            let digest = if let Some(digest) = digest {
                 digest
+            } else if let Some(digest) = index.inline_digests.get(path) {
+                digest.clone()
             } else {
                 let bytes = repository
                     .download_file_to_bytes()
@@ -664,18 +748,20 @@ impl HuggingFaceModelImporter {
                     .context(InlineImportDownloadSnafu { path })?;
                 let actual = bytes.len() as u64;
                 ensure!(
-                    actual == metadata.file_size,
+                    actual == size,
                     SizeMismatchSnafu {
                         path,
-                        expected: metadata.file_size,
+                        expected: size,
                         actual,
                     }
                 );
-                sha256(&bytes)
+                let digest = sha256(&bytes);
+                index.inline_digests.insert(path.clone(), digest.clone());
+                digest
             };
             entries.push(ImportedFile {
-                filename: metadata.filename,
-                size: metadata.file_size,
+                filename: path.clone(),
+                size,
                 digest,
             });
         }
@@ -926,87 +1012,11 @@ fn build_import_client(token: Option<&str>, proxy: Option<&str>) -> Result<reqwe
     }
     let mut builder = reqwest::Client::builder()
         .default_headers(headers)
-        // The Hub's identity headers are on the resolve response, before its
-        // redirect to a signed Xet/CDN URL.
         .redirect(reqwest::redirect::Policy::none());
     if let Some(proxy) = proxy {
         builder = builder.proxy(reqwest::Proxy::all(proxy).context(HttpSnafu)?);
     }
     builder.build().context(HttpSnafu)
-}
-
-async fn read_import_metadata(
-    client: &reqwest::Client,
-    repository_id: &str,
-    commit_oid: &str,
-    path: &str,
-) -> Result<ImportedFileMetadata> {
-    let url = model_resolve_url(repository_id, commit_oid, path);
-    let response = client.head(&url).send().await.context(ImportHttpSnafu {
-        operation: "reading immutable file metadata",
-        path,
-    })?;
-    let status = response.status();
-    ensure!(
-        status.is_success() || status.is_redirection(),
-        ImportHttpStatusSnafu { path, status }
-    );
-    let headers = response.headers();
-    let commit_hash = import_header(headers, "x-repo-commit", path)?;
-    let etag = headers
-        .get("x-linked-etag")
-        .or_else(|| headers.get(ETAG))
-        .context(MissingImportHeaderSnafu {
-            path,
-            header: "X-Linked-ETag/ETag",
-        })?
-        .to_str()
-        .map_err(|_| Error::InvalidImportHeader {
-            path: path.to_owned(),
-            header: "X-Linked-ETag/ETag",
-            value: "<non-ASCII>".into(),
-        })?
-        .trim_start_matches("W/")
-        .trim_matches('"')
-        .to_owned();
-    let size_value = headers
-        .get("x-linked-size")
-        .or_else(|| headers.get(CONTENT_LENGTH))
-        .context(MissingImportHeaderSnafu {
-            path,
-            header: "X-Linked-Size/Content-Length",
-        })?
-        .to_str()
-        .map_err(|_| Error::InvalidImportHeader {
-            path: path.to_owned(),
-            header: "X-Linked-Size/Content-Length",
-            value: "<non-ASCII>".into(),
-        })?;
-    let file_size = size_value.parse().map_err(|_| Error::InvalidImportHeader {
-        path: path.to_owned(),
-        header: "X-Linked-Size/Content-Length",
-        value: size_value.to_owned(),
-    })?;
-    Ok(ImportedFileMetadata {
-        filename: path.to_owned(),
-        etag,
-        commit_hash,
-        file_size,
-    })
-}
-
-fn import_header(headers: &HeaderMap, name: &'static str, path: &str) -> Result<String> {
-    let value = headers
-        .get(name)
-        .context(MissingImportHeaderSnafu { path, header: name })?;
-    value
-        .to_str()
-        .map(str::to_owned)
-        .map_err(|_| Error::InvalidImportHeader {
-            path: path.to_owned(),
-            header: name,
-            value: "<non-ASCII>".into(),
-        })
 }
 
 fn validate_import_spec(
@@ -1440,24 +1450,32 @@ mod tests {
             ),
             Err(Error::InvalidImportPath { .. })
         ));
-        let mut file = ImportedFileMetadata {
-            filename: "config.json".into(),
-            etag: "invalid-etag".into(),
-            commit_hash: String::new(),
-            file_size: 10,
+        let mut file = ImportSibling {
+            rfilename: "config.json".into(),
+            size: Some(10),
+            blob_id: None,
+            lfs: None,
         };
         assert!(matches!(
-            file.linked_digest(),
+            file.size_and_digest(),
             Err(Error::MissingLfsMetadata { .. })
         ));
-        file.etag = "a".repeat(40);
-        assert!(file.linked_digest().unwrap().is_none());
-        file.file_size = MAX_INLINE_IMPORT_BYTES + 1;
+        file.blob_id = Some("a".repeat(40));
+        assert!(file.size_and_digest().unwrap().1.is_none());
+        file.size = Some(MAX_INLINE_IMPORT_BYTES + 1);
         assert!(matches!(
-            file.linked_digest(),
+            file.size_and_digest(),
             Err(Error::InlineImportTooLarge { .. })
         ));
-        file.etag = "a".repeat(64);
-        assert!(file.linked_digest().unwrap().is_some());
+        file.lfs = Some(ImportLfs {
+            size: file.size,
+            sha256: Some("a".repeat(40)),
+        });
+        assert!(matches!(
+            file.size_and_digest(),
+            Err(Error::InvalidLfsDigest { .. })
+        ));
+        file.lfs.as_mut().unwrap().sha256 = Some("a".repeat(64));
+        assert!(file.size_and_digest().unwrap().1.is_some());
     }
 }

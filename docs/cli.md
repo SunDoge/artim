@@ -69,6 +69,19 @@ use `artim models --min-version 1.10`. The CLI enables SQL by default. Build it 
 `--no-default-features` for a version without GlueSQL. The HTTP reader SDK defaults
 to SQL off. Enable `artim-reader/sql` to use `ReaderBuilder::sql` in Rust.
 
+Export the tables and columns available in one snapshot as JSON.
+
+```bash
+artim --registry ./registry schema db --output schema.json
+artim schema db --from https://cdn.example.com/artim --snapshot "$snapshot_id"
+```
+
+The export includes its format `version`, the `snapshot_id`, and a `tables` map.
+Each column lists its observed or built-in `types`. A custom field can report
+several types. `optional` means the key may be missing from a row, while
+`nullable` means a SQL projection can return null. Only the SQL catalogs are
+read during export.
+
 Models selected by their properties can omit `name` and `version` in the
 manifest. Supply a stable `object_id`. Select `_refnix_id` together with the
 properties you want to see, then pass the ID to `artim pull --id <OBJECT_ID>`.
@@ -99,8 +112,12 @@ artim pull --group group:vision-q4@1 --snapshot "$snapshot_id" \
   --from https://cdn.example.com/my-registry --output ./models/vision-q4
 ```
 
-`groups` and `plan` print JSON. The plan includes `snapshot_id`, component paths,
-loading entrypoints, file sizes and digests, and the total size before cache reuse.
+`groups` and `plan` print JSON. The plan includes `snapshot_id`, installed paths,
+loading entrypoints, file sizes and digests. `total_bytes` is the installed size.
+`download_bytes` counts distinct blobs with an empty cache. When a cache is
+available to the planner, `estimated_download_bytes` accounts for files with
+matching cache metadata. Pull still verifies their digests before use.
+`preparation_bytes` reports additional disk space declared by the publisher.
 If a member omits `entrypoint`, use its component directory to load it.
 The group receipt is published after all components finish. See
 [publishing a group](publishing.md#publish-an-installation-group) to create one.
@@ -157,7 +174,7 @@ For a checkout previously configured as Refnix, rename the project manifest to
 `artim.toml`, move local settings to `.artim/config.toml`, and switch project-specific
 environment variables to `ARTIM_*`. Keep existing registry paths and URLs. Published
 catalogs use the reserved `_refnix_*` fields, and Hugging Face and ModelScope
-default to the `refnix/` registry prefix.
+default to the `artim/` registry prefix.
 
 ## Generate JSON Schemas
 

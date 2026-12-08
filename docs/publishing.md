@@ -40,8 +40,9 @@ command builds these entries from upstream metadata.
 
 Import selected files from an existing Hugging Face model. LFS-backed weights are
 referenced by their Hub-reported SHA-256 without downloading them at import time.
-The importer fetches small Git files such as tokenizer configs to compute their
-SHA-256. Every reference uses a commit-pinned URI and preserves the selected local path:
+The importer loads one file index per repository and revision per manifest.
+It fetches small Git files such as tokenizer configs to compute their SHA-256.
+Every reference uses a commit-pinned URI and preserves the selected local path:
 
 ```toml
 # artim.toml -- safe to commit; secrets are never read from this file.
@@ -188,3 +189,11 @@ Use the [CLI group commands](cli.md#groups-and-installation-plans) to inspect an
 install the published combination. A new combination gets a new group ID. For a
 DSpark build, publish a separate plan with `features: ["dspark"]`, the drafter
 member, and the runtime version or build identifier in `runtime.version`.
+
+Use `install_paths` on a member when a launcher requires a specific directory
+layout. Map paths within the source model to paths relative to the group output.
+For example, `"install_paths": {"source.gguf": "runtime/model.gguf"}` installs
+that file as `runtime/model.gguf`. The same mapping resolves the member's
+entrypoint. Files without a mapping keep their default component paths.
+Set `preparation_bytes` on the group if the launcher needs additional space to
+generate files after the download.

@@ -48,6 +48,13 @@ impl BlobCache {
         self.root.join(algorithm).join(digest.to_string())
     }
 
+    /// Cheap planning hint. Restore still verifies the bytes before using them.
+    pub(crate) async fn contains_size(&self, digest: &Digest, size: u64) -> bool {
+        tokio::fs::symlink_metadata(self.path(digest))
+            .await
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
+    }
+
     pub(crate) async fn restore(
         &self,
         context: &FileDownloadContext<'_>,
@@ -73,12 +80,21 @@ impl BlobCache {
         if !meta.is_file() || meta.len() != context.expected_size {
             return Ok(false);
         }
-        let mut input = tokio::fs::File::open(path).await.context(IoSnafu {
+        let input = tokio::fs::File::open(path).await.context(IoSnafu {
             operation: "opening cached blob",
             path,
         })?;
         let target = context.target;
         let (mut output, temporary) = temporary_file(target)?;
+        let cloned = reflink(&input, &output).await;
+        let mut input = if cloned {
+            output.try_clone().await.context(IoSnafu {
+                operation: "opening cloned cache file for verification",
+                path: &temporary,
+            })?
+        } else {
+            input
+        };
         let mut sha256 = Sha256::new();
         let mut blake3 = blake3::Hasher::new();
         let mut size = 0_u64;
@@ -98,10 +114,12 @@ impl BlobCache {
             let bytes = &buffer[..read];
             sha256.update(bytes);
             blake3.update(bytes);
-            output.write_all(bytes).await.context(IoSnafu {
-                operation: "copying cached blob",
-                path: target,
-            })?;
+            if !cloned {
+                output.write_all(bytes).await.context(IoSnafu {
+                    operation: "copying cached blob",
+                    path: target,
+                })?;
+            }
         }
         if size != context.expected_size
             || verify_download_digests(context.digests, &sha256, &blake3).is_err()
@@ -143,17 +161,44 @@ impl BlobCache {
                 operation: "opening verified blob for caching",
                 path: context.target,
             })?;
-        let size = tokio::io::copy(&mut source, &mut output)
-            .await
-            .context(IoSnafu {
-                operation: "populating blob cache",
-                path: &path,
-            })?;
+        let size = if reflink(&source, &output).await {
+            output
+                .metadata()
+                .await
+                .context(IoSnafu {
+                    operation: "checking cloned cache file",
+                    path: &temporary,
+                })?
+                .len()
+        } else {
+            tokio::io::copy(&mut source, &mut output)
+                .await
+                .context(IoSnafu {
+                    operation: "populating blob cache",
+                    path: &path,
+                })?
+        };
         if size == context.expected_size {
             commit(output, temporary, &path).await?;
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn reflink(source: &tokio::fs::File, target: &tokio::fs::File) -> bool {
+    let (Ok(source), Ok(target)) = (source.try_clone().await, target.try_clone().await) else {
+        return false;
+    };
+    let (source, target) = (source.into_std().await, target.into_std().await);
+    tokio::task::spawn_blocking(move || rustix::fs::ioctl_ficlone(target, source).is_ok())
+        .await
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn reflink(_: &tokio::fs::File, _: &tokio::fs::File) -> bool {
+    false
 }
 
 fn temporary_file(target: &Path) -> Result<(tokio::fs::File, tempfile::TempPath)> {

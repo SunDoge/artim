@@ -729,11 +729,13 @@ async fn remove_compact_and_gc_reclaims_unreferenced_blobs_and_snapshots() {
                 description: None,
                 recommended: false,
                 features: Vec::new(),
+                preparation_bytes: None,
                 members: vec![artim_core::model_group::GroupMember {
                     name: "main".into(),
                     model_id: "model:drop".into(),
                     description: None,
                     entrypoint: Some("drop.bin".into()),
+                    install_paths: Default::default(),
                 }],
             },
         )
@@ -757,7 +759,12 @@ async fn remove_compact_and_gc_reclaims_unreferenced_blobs_and_snapshots() {
         .unwrap();
     assert_eq!(dry.deleted_objects, 1);
     assert_eq!(dry.deleted_keys, vec![orphan_blob.uris[0].clone()]);
-    assert!(LocalStore::new(root).exists(&orphan_blob.uris[0]).await.unwrap());
+    assert!(
+        LocalStore::new(root)
+            .exists(&orphan_blob.uris[0])
+            .await
+            .unwrap()
+    );
 
     // Removing a model still referenced by a group must be rejected.
     writer
@@ -786,8 +793,16 @@ async fn remove_compact_and_gc_reclaims_unreferenced_blobs_and_snapshots() {
         })
         .await
         .unwrap();
-    assert_eq!(before_compact.deleted_keys, vec![orphan_blob.uris[0].clone()]);
-    assert!(LocalStore::new(root).exists(&dropped_blob.uris[0]).await.unwrap());
+    assert_eq!(
+        before_compact.deleted_keys,
+        vec![orphan_blob.uris[0].clone()]
+    );
+    assert!(
+        LocalStore::new(root)
+            .exists(&dropped_blob.uris[0])
+            .await
+            .unwrap()
+    );
 
     // Compact collapses history into a fresh root snapshot (sequence 1, parent None).
     let compacted = writer.compact().await.unwrap();
@@ -814,4 +829,45 @@ async fn remove_compact_and_gc_reclaims_unreferenced_blobs_and_snapshots() {
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].id, "model:keep");
     assert!(reader.groups().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn gc_preserves_staged_weights_and_rejects_an_unrepresentable_age() {
+    let directory = tempfile::tempdir().unwrap();
+    let writer = RegistryWriter::init(directory.path()).await.unwrap();
+    writer.publish().await.unwrap();
+    let staged = writer.store_blob(b"staged").await.unwrap();
+    let orphan = writer.store_blob(b"orphan").await.unwrap();
+    let mut candidate = model("model:staged");
+    candidate.model.files.push(ArtifactFile {
+        path: "weights.bin".into(),
+        blob: staged.clone(),
+        ..Default::default()
+    });
+    writer.stage_model(candidate).await.unwrap();
+
+    let invalid = writer
+        .gc(GcOptions {
+            min_age: std::time::Duration::MAX,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(invalid, Error::InvalidGcAge));
+
+    let report = writer
+        .gc(GcOptions {
+            min_age: std::time::Duration::ZERO,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.deleted_keys, orphan.uris);
+    writer.publish().await.unwrap();
+    assert!(
+        LocalStore::new(directory.path())
+            .exists(&staged.uris[0])
+            .await
+            .unwrap()
+    );
 }

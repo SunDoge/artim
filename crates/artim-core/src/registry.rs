@@ -1,7 +1,6 @@
 use crate::{
     Algorithm, ArtifactFile, Digest, LocalStore, Model, ModelRecord, ReadStore, blake3,
-    model_group::ModelGroup,
-    store::ObjectVersion,
+    model_group::ModelGroup, store::ObjectVersion,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
@@ -204,9 +203,7 @@ pub fn blob_key(digest: &Digest) -> String {
 }
 
 pub async fn read_head(store: &dyn ReadStore) -> Result<(Head, Snapshot, Vec<u8>)> {
-    let (head, snapshot, bytes, _) = read_head_versioned(store)
-        .await?
-        .context(NoSnapshotSnafu)?;
+    let (head, snapshot, bytes, _) = read_head_versioned(store).await?.context(NoSnapshotSnafu)?;
     Ok((head, snapshot, bytes))
 }
 
@@ -286,6 +283,10 @@ pub struct CatalogReader<'a> {
 }
 
 impl<'a> CatalogReader<'a> {
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
     pub async fn open(store: &'a dyn ReadStore, snapshot_id: Option<&str>) -> Result<Self> {
         Ok(Self {
             store,

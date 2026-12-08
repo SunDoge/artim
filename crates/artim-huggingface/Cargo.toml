@@ -13,6 +13,7 @@ hf-hub.workspace = true
 artim-core = { path = "../artim-core" }
 artim-writer = { path = "../artim-writer" }
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
 tokio.workspace = true
