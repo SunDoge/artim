@@ -117,7 +117,7 @@ input. Import preserves these fields in the model's JSON document, so SQL can se
 records by their properties.
 
 ```bash
-artim sql "SELECT _refnix_id, model_size FROM models WHERE arch = 'yolox' AND exposes_nms_threshold = TRUE AND input_height = 960"
+artim sql "SELECT _artim_id, model_size FROM models WHERE arch = 'yolox' AND exposes_nms_threshold = TRUE AND input_height = 960"
 ```
 
 To distribute several formats or quantizations from one checkpoint, declare one
@@ -132,7 +132,7 @@ from a pinned Hugging Face revision. After importing and publishing the manifest
 list their formats and precision with:
 
 ```bash
-artim sql 'SELECT source_checkpoint_id, format, precision, _refnix_size FROM models'
+artim sql 'SELECT source_checkpoint_id, format, precision, _artim_size FROM models'
 ```
 
 ## Model schemas

@@ -21,7 +21,7 @@ or a remote `--from` source.
 For example:
 
 ```bash
-artim models --from ms://SunDoge/yolox-manga-text-detection
+artim models --from ms://owner/repository
 artim models --name encoder --min-version 1.10
 ```
 
@@ -35,7 +35,7 @@ artim pull Anima-Turbo@1.1
 
 Use `--snapshot <id>` to select an older snapshot through the verified parent chain.
 
-The CLI reports progress in 5% increments and uses the reader's resumable `.refnix-part` files.
+The CLI reports progress in 5% increments and uses the reader's resumable `.artim-part` files.
 
 Remote publication shows upload progress on terminal stderr. Hugging Face reports
 logical bytes processed for a commit, while ModelScope LFS and S3 show per-file
@@ -53,16 +53,16 @@ contains one row per installed path, with `model_id`, `path`, `digest`, `size`,
 cargo build --release -p artim-cli
 
 artim --registry ./registry sql \
-  "SELECT name, version, _refnix_size FROM models WHERE input_width = 960 AND format = 'onnx' ORDER BY _refnix_release_seq DESC LIMIT 5"
+  "SELECT name, version, _artim_size FROM models WHERE input_width = 960 AND format = 'onnx' ORDER BY _artim_release_seq DESC LIMIT 5"
 
 artim sql --from https://cdn.example.com/artim \
-  "SELECT name, version FROM models ORDER BY _refnix_release_seq DESC"
+  "SELECT name, version FROM models ORDER BY _artim_release_seq DESC"
 
 artim sql "SELECT model_id, path, digest FROM model_files WHERE path = 'tokenizer.json'"
 ```
 
-Use `--snapshot <id>` to pin a historical catalog. `_refnix_release_seq` orders
-records by publication. `_refnix_published_at` is UTC RFC 3339 text with nine
+Use `--snapshot <id>` to pin a historical catalog. `_artim_release_seq` orders
+records by publication. `_artim_published_at` is UTC RFC 3339 text with nine
 fractional digits, or `NULL` for records published before timestamps were stored.
 `version` is text in SQL. For semantic version comparisons,
 use `artim models --min-version 1.10`. The CLI enables SQL by default. Build it with
@@ -83,14 +83,14 @@ several types. `optional` means the key may be missing from a row, while
 read during export.
 
 Models selected by their properties can omit `name` and `version` in the
-manifest. Supply a stable `object_id`. Select `_refnix_id` together with the
+manifest. Supply a stable `object_id`. Select `_artim_id` together with the
 properties you want to see, then pass the ID to `artim pull --id <OBJECT_ID>`.
 To select and download from the same snapshot in one command, pass a read-only
-query that returns exactly one row containing `_refnix_id`:
+query that returns exactly one row containing `_artim_id`:
 
 ```bash
-artim pull --from ms://SunDoge/yolox-manga-text-detection \
-  --sql "SELECT _refnix_id FROM models WHERE exposes_nms_threshold = TRUE"
+artim pull --from ms://owner/repository \
+  --sql "SELECT _artim_id FROM models WHERE exposes_nms_threshold = TRUE"
 ```
 
 After publishing the updated [YOLOX example](../examples/yolox-manga-text-detection/artim.toml)
@@ -98,7 +98,7 @@ to a local registry, select a model by architecture, model size, and resolution.
 
 ```bash
 artim --registry ./registry pull \
-  --sql "SELECT _refnix_id FROM models WHERE arch = 'yolox' AND model_size = 'tiny' AND input_width = 960 AND input_height = 960 AND format = 'onnx'"
+  --sql "SELECT _artim_id FROM models WHERE arch = 'yolox' AND model_size = 'tiny' AND input_width = 960 AND input_height = 960 AND format = 'onnx'"
 ```
 
 ## Groups and installation plans
@@ -170,10 +170,7 @@ The corresponding environment variables are `ARTIM_REGISTRY`, `ARTIM_REGISTRY_UR
 `ARTIM_DOWNLOAD_DIR`. `HF_TOKEN` and the optional HTTP-reader credential
 `ARTIM_BEARER_TOKEN` remain environment-only.
 
-For a checkout previously configured as Refnix, rename the project manifest to
-`artim.toml`, move local settings to `.artim/config.toml`, and switch project-specific
-environment variables to `ARTIM_*`. Keep existing registry paths and URLs. Published
-catalogs use the reserved `_refnix_*` fields, and Hugging Face and ModelScope
+Published catalogs reserve the `_artim_*` fields. Hugging Face and ModelScope
 default to the `artim/` registry prefix.
 
 ## Generate JSON Schemas

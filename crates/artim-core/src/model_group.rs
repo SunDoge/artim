@@ -188,12 +188,12 @@ fn valid_install_path(path: &str) -> bool {
         && !path
             .split('/')
             .next()
-            .is_some_and(|part| part.eq_ignore_ascii_case(".refnix"))
+            .is_some_and(|part| part.eq_ignore_ascii_case(".artim"))
         && path.split('/').all(|part| {
             !matches!(part, "" | "." | "..")
                 && !part.contains(':')
                 && !part.ends_with(['.', ' '])
-                && !part.to_ascii_lowercase().ends_with(".refnix-part")
+                && !part.to_ascii_lowercase().ends_with(".artim-part")
         })
 }
 

@@ -57,14 +57,14 @@ completion. Each mirror has a new `attempt`; a resumed request begins at the off
 `Resuming` event. The callback runs synchronously on the download task and must return quickly;
 applications should forward events to a channel when UI or persistence work may block.
 
-Interrupted files remain beside their target as `<filename>.refnix-part`. A later process rehashes
+Interrupted files remain beside their target as `<filename>.artim-part`. A later process rehashes
 the saved prefix, emits `DownloadEvent::Resuming`, and requests the remaining bytes with HTTP Range.
 Partial bytes can continue from another mirror because the final file is accepted only after its
 declared size and every digest match. If a server ignores Range and returns the complete file, the
 reader truncates the partial file and safely restarts from byte zero. Invalid or oversized partial
 files are discarded; successfully verified files are atomically renamed to their final path.
 
-After every file in a model version has been verified, the reader writes `.refnix/install.json`
+After every file in a model version has been verified, the reader writes `.artim/install.json`
 inside the destination and then emits `DownloadEvent::ModelCompleted`. The receipt records the
 model object ID, snapshot ID, and installed files. Use
 `artim_reader::model_installation(destination).await?` to check whether the installation is

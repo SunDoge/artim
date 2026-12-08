@@ -91,11 +91,11 @@ use ColumnType::{Array, Boolean, Integer, Number, Object, String as Text};
 
 // The baseline keeps built-in fields visible in empty or sparse catalogs.
 const MODEL_COLUMNS: &[(&str, ColumnType, bool)] = &[
-    ("_refnix_id", Text, false),
-    ("_refnix_release_seq", Integer, false),
-    ("_refnix_size", Integer, false),
-    ("_refnix_published_at", Text, false),
-    ("_refnix_schema", Text, true),
+    ("_artim_id", Text, false),
+    ("_artim_release_seq", Integer, false),
+    ("_artim_size", Integer, false),
+    ("_artim_published_at", Text, false),
+    ("_artim_schema", Text, true),
     ("name", Text, true),
     ("version", Text, true),
     ("precision", Text, true),
@@ -157,8 +157,7 @@ fn describe(
         rows += 1;
         let fields: Map<String, Value> =
             serde_json::from_slice(row).context(RowSnafu { table, row: rows })?;
-        let published_at_missing =
-            table == "models" && !fields.contains_key("_refnix_published_at");
+        let published_at_missing = table == "models" && !fields.contains_key("_artim_published_at");
         for (name, value) in fields {
             let column = columns.entry(name).or_default();
             column.present += 1;
@@ -178,7 +177,7 @@ fn describe(
         }
         if published_at_missing {
             let published_at = columns
-                .get_mut("_refnix_published_at")
+                .get_mut("_artim_published_at")
                 .expect("models has a publication time column");
             published_at.present += 1;
             published_at.nullable = true;
@@ -192,7 +191,7 @@ fn describe(
             } else {
                 seen.present < rows
             };
-            let nullable = seen.nullable || optional || name == "_refnix_published_at";
+            let nullable = seen.nullable || optional || name == "_artim_published_at";
             (
                 name,
                 Column {

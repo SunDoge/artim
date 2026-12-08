@@ -332,7 +332,7 @@ impl ArtimReader {
         sql::execute(&self.reader.catalogs(), query).await
     }
 
-    /// Select exactly one model by its `_refnix_id` in the pinned snapshot.
+    /// Select exactly one model by its `_artim_id` in the pinned snapshot.
     #[cfg(feature = "sql")]
     pub async fn select_model_id(&self, query: &str) -> Result<String> {
         sql::model_id(&self.sql(query).await?).context(SqlSnafu)
@@ -1214,7 +1214,7 @@ fn validate_artifact_path(path: &str) -> Result<()> {
             invalid("path component is not portable")
         );
         ensure!(
-            !component.to_ascii_lowercase().ends_with(".refnix-part"),
+            !component.to_ascii_lowercase().ends_with(".artim-part"),
             invalid("path is reserved for partial downloads")
         );
     }
@@ -1223,7 +1223,7 @@ fn validate_artifact_path(path: &str) -> Result<()> {
 
 fn partial_path(target: &Path) -> PathBuf {
     let mut path = target.as_os_str().to_os_string();
-    path.push(".refnix-part");
+    path.push(".artim-part");
     PathBuf::from(path)
 }
 

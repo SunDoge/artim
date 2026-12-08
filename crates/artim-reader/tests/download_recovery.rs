@@ -63,7 +63,7 @@ async fn interrupted_download_is_resumed_by_the_next_call() {
         .download_model_version("recovery", "1.0.0", &destination)
         .await;
     assert!(matches!(first, Err(Error::MirrorsFailed { .. })));
-    let partial = destination.join("weights/model.bin.refnix-part");
+    let partial = destination.join("weights/model.bin.artim-part");
     let saved = tokio::fs::metadata(&partial).await.unwrap().len();
     assert!(saved > 0 && saved < data.len() as u64);
 
@@ -110,7 +110,7 @@ async fn digest_mismatch_never_installs_or_keeps_a_corrupt_partial() {
             .unwrap()
     );
     assert!(
-        !tokio::fs::try_exists(destination.join("weights/model.bin.refnix-part"))
+        !tokio::fs::try_exists(destination.join("weights/model.bin.artim-part"))
             .await
             .unwrap()
     );
@@ -205,7 +205,7 @@ async fn complete_valid_partial_is_installed_without_network_download() {
         .await
         .unwrap();
     tokio::fs::write(
-        destination.join("weights/model.bin.refnix-part"),
+        destination.join("weights/model.bin.artim-part"),
         data.as_ref(),
     )
     .await
@@ -242,7 +242,7 @@ async fn oversized_partial_is_discarded_before_full_download() {
         .unwrap();
     let mut oversized = data.to_vec();
     oversized.extend_from_slice(b"garbage");
-    tokio::fs::write(destination.join("weights/model.bin.refnix-part"), oversized)
+    tokio::fs::write(destination.join("weights/model.bin.artim-part"), oversized)
         .await
         .unwrap();
     let reader = ArtimReader::builder(&server.base_url)
@@ -272,7 +272,7 @@ async fn corrupt_partial_is_automatically_retried_from_zero_once() {
     let data = Arc::new(b"recover after corrupt partial".repeat(4096));
     publish_model(&registry_root, blob(&data, vec!["blob.bin".into()])).await;
     let server = spawn_server(registry_root, Arc::clone(&data), BlobBehavior::Normal).await;
-    let partial = destination.join("weights/model.bin.refnix-part");
+    let partial = destination.join("weights/model.bin.artim-part");
     tokio::fs::create_dir_all(partial.parent().unwrap())
         .await
         .unwrap();
@@ -312,7 +312,7 @@ async fn mismatched_content_range_is_rejected_without_appending() {
     )
     .await;
     let partial_size = data.len() / 4;
-    let partial = destination.join("weights/model.bin.refnix-part");
+    let partial = destination.join("weights/model.bin.artim-part");
     tokio::fs::create_dir_all(partial.parent().unwrap())
         .await
         .unwrap();
@@ -457,7 +457,7 @@ async fn receipt_tracks_whole_installation_and_retry_reuses_completed_assets() {
 
     let lock = std::fs::OpenOptions::new()
         .write(true)
-        .open(destination.join(".refnix/install.lock"))
+        .open(destination.join(".artim/install.lock"))
         .unwrap();
     lock.try_lock().unwrap();
     assert!(model_installation(&destination).await.unwrap().is_none());

@@ -20,6 +20,32 @@ fn model(id: &str) -> ModelRecord {
 }
 
 #[tokio::test]
+async fn old_catalog_format_requires_a_new_registry_before_publishing() {
+    let root = tempfile::tempdir().unwrap();
+    let writer = RegistryWriter::init(root.path()).await.unwrap();
+    writer.publish().await.unwrap();
+    let store = LocalStore::new(root.path());
+    let mut head: serde_json::Value =
+        serde_json::from_slice(&store.get("HEAD").await.unwrap()).unwrap();
+    assert_eq!(head["format"], 2);
+    head["format"] = 1.into();
+    let old = serde_json::to_vec(&head).unwrap();
+    store.put_mutable("HEAD", &old).await.unwrap();
+
+    assert!(matches!(
+        SnapshotReader::open_local(root.path(), None).await,
+        Err(ReadError::OldCatalogFormat)
+    ));
+    assert!(matches!(
+        writer.publish().await,
+        Err(Error::Read {
+            source: ReadError::OldCatalogFormat
+        })
+    ));
+    assert_eq!(store.get("HEAD").await.unwrap(), old);
+}
+
+#[tokio::test]
 async fn publication_is_idempotent_and_readers_stay_pinned() {
     let root = tempfile::tempdir().unwrap();
     let writer = RegistryWriter::init(root.path()).await.unwrap();
@@ -76,8 +102,7 @@ async fn publishing_from_legacy_catalog_preserves_unknown_times() {
     let writer = RegistryWriter::init(root.path()).await.unwrap();
     let store = LocalStore::new(root.path());
     let mut legacy = writer.publish().await.unwrap();
-    let models =
-        b"{\"_refnix_id\":\"model:legacy\",\"_refnix_release_seq\":1,\"_refnix_size\":0}\n";
+    let models = b"{\"_artim_id\":\"model:legacy\",\"_artim_release_seq\":1,\"_artim_size\":0}\n";
     legacy.model_catalog = FileRef::new(models);
     legacy.published_at = None;
     store

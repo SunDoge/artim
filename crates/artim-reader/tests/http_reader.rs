@@ -108,7 +108,7 @@ async fn sql_needs_only_head_snapshot_and_catalog_over_http() {
     std::fs::create_dir_all(files_path.parent().unwrap()).unwrap();
     std::fs::copy(registry_root.join(files_key), files_path).unwrap();
     let result = ArtimReader::builder(&url).cache_dir(root.path().join("cache"))
-        .sql("SELECT m.version, f.path, f.role, f.size FROM models AS m JOIN model_files AS f ON m._refnix_id = f.model_id")
+        .sql("SELECT m.version, f.path, f.role, f.size FROM models AS m JOIN model_files AS f ON m._artim_id = f.model_id")
         .await.unwrap();
     assert_eq!(
         result["rows"],
@@ -386,11 +386,11 @@ async fn check_variant_downloads(name: &str, version: &str) {
     {
         use artim_reader::{Error, sql::Error as SqlError};
         let filter = format!(
-            "_refnix_size = {}",
+            "_artim_size = {}",
             models[0].1.len() + tokenizer_bytes.len()
         );
         let id = reader
-            .select_model_id(&format!("SELECT _refnix_id FROM models WHERE {filter}"))
+            .select_model_id(&format!("SELECT _artim_id FROM models WHERE {filter}"))
             .await
             .unwrap();
         assert_eq!(id, "model:a/b");
@@ -402,16 +402,16 @@ async fn check_variant_downloads(name: &str, version: &str) {
             id
         );
         for (query, count) in [
-            ("SELECT _refnix_id FROM models", 2),
-            ("SELECT _refnix_id FROM models WHERE _refnix_size = 0", 0),
+            ("SELECT _artim_id FROM models", 2),
+            ("SELECT _artim_id FROM models WHERE _artim_size = 0", 0),
         ] {
             assert!(
                 matches!(reader.select_model_id(query).await, Err(Error::Sql { source: SqlError::ModelSelectionCount { count: n } }) if n == count)
             );
         }
         for query in [
-            "SELECT _refnix_size FROM models LIMIT 1",
-            "SELECT _refnix_id, _refnix_id FROM models LIMIT 1",
+            "SELECT _artim_size FROM models LIMIT 1",
+            "SELECT _artim_id, _artim_id FROM models LIMIT 1",
         ] {
             assert!(matches!(
                 reader.select_model_id(query).await,
@@ -612,7 +612,7 @@ async fn queries_static_registry_and_downloads_model_with_mirror_fallback() {
     );
 
     let partial_size = weights.len() / 3;
-    let partial_path = download_root.join("weights/model.bin.refnix-part");
+    let partial_path = download_root.join("weights/model.bin.artim-part");
     tokio::fs::create_dir_all(partial_path.parent().unwrap())
         .await
         .unwrap();
@@ -621,7 +621,7 @@ async fn queries_static_registry_and_downloads_model_with_mirror_fallback() {
         .unwrap();
     let config_partial_size = 5;
     tokio::fs::write(
-        download_root.join("config.json.refnix-part"),
+        download_root.join("config.json.artim-part"),
         &config[..config_partial_size],
     )
     .await

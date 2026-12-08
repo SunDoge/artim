@@ -28,8 +28,8 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-pub(crate) const STATE_DIR: &str = ".refnix";
-pub const INSTALLATION_RECEIPT: &str = ".refnix/install.json";
+pub(crate) const STATE_DIR: &str = ".artim";
+pub const INSTALLATION_RECEIPT: &str = ".artim/install.json";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ModelInstallation {

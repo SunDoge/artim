@@ -251,7 +251,7 @@ def exercise(lib, root):
 
             destination = root / "installed"
             (destination / "llm").mkdir(parents=True)
-            (destination / "llm/model.bin.refnix-part").write_bytes(data[:21])
+            (destination / "llm/model.bin.artim-part").write_bytes(data[:21])
             call(
                 lib, "reader_pull_group", reader, b"group:q4", str(destination).encode()
             )

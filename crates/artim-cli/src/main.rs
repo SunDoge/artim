@@ -379,13 +379,13 @@ struct Plan {
 struct Pull {
     /// Model selector in name@version form
     model: Option<String>,
-    /// Object ID returned by SQL as _refnix_id
+    /// Object ID returned by SQL as _artim_id
     #[usage(long)]
     id: Option<String>,
     /// Group manifest ID
     #[usage(long)]
     group: Option<String>,
-    /// Read-only SQL query returning exactly one row with _refnix_id
+    /// Read-only SQL query returning exactly one row with _artim_id
     #[cfg(feature = "sql")]
     #[usage(long)]
     sql: Option<String>,

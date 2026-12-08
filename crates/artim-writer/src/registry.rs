@@ -908,7 +908,7 @@ fn validate_model(record: &ModelRecord) -> Result<()> {
                 .model
                 .metadata
                 .keys()
-                .any(|key| key.starts_with("_refnix_")),
+                .any(|key| key.starts_with("_artim_")),
         InvalidModelSnafu {
             id,
             reason: "model ID is empty or metadata uses a reserved field",
@@ -954,12 +954,12 @@ fn valid_artifact_path(path: &str) -> bool {
         && !path
             .split('/')
             .next()
-            .is_some_and(|part| part.eq_ignore_ascii_case(".refnix"))
+            .is_some_and(|part| part.eq_ignore_ascii_case(".artim"))
         && path.split('/').all(|part| {
             !matches!(part, "" | "." | "..")
                 && !part.contains(':')
                 && !part.ends_with(['.', ' '])
-                && !part.to_ascii_lowercase().ends_with(".refnix-part")
+                && !part.to_ascii_lowercase().ends_with(".artim-part")
         })
 }
 

@@ -46,6 +46,6 @@ the installation directory to load each component. Planning uses metadata only.
 ## Query custom metadata
 
 If the CLI has SQL enabled, use `artim sql --from "$registry" --snapshot "$snapshot_id" --json`
-with a read-only SELECT. Select `_refnix_id` from `models` to get an ID for
+with a read-only SELECT. Select `_artim_id` from `models` to get an ID for
 `pull --id`. For example, pass
-`SELECT _refnix_id, format FROM models WHERE format = 'onnx'` as the statement.
+`SELECT _artim_id, format FROM models WHERE format = 'onnx'` as the statement.

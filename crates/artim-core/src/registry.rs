@@ -7,7 +7,7 @@ use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::OnceCell;
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 #[doc(hidden)]
 pub const HEAD: &str = "HEAD";
 
@@ -51,6 +51,7 @@ impl Head {
     #[doc(hidden)]
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let head: Self = serde_json::from_slice(bytes).context(HeadFormatSnafu)?;
+        ensure!(head.format != 1, OldCatalogFormatSnafu);
         ensure!(
             head.format == FORMAT,
             UnsupportedFormatSnafu {
@@ -84,6 +85,10 @@ pub enum Error {
         "invalid registry HEAD; rebuild repositories that use the old binary format: {source}"
     ))]
     HeadFormat { source: serde_json::Error },
+    #[snafu(display(
+        "registry format 1 uses older catalog fields; rebuild it from its source manifests in a new registry"
+    ))]
+    OldCatalogFormat,
     #[snafu(display("unsupported registry format {format}"))]
     UnsupportedFormat { format: u32 },
     #[snafu(display("no snapshot has been published"))]
@@ -113,20 +118,20 @@ pub struct GroupRecord {
 #[derive(Serialize, Deserialize)]
 #[doc(hidden)]
 pub struct ModelRow {
-    #[serde(rename = "_refnix_id")]
+    #[serde(rename = "_artim_id")]
     pub id: String,
-    #[serde(rename = "_refnix_release_seq")]
+    #[serde(rename = "_artim_release_seq")]
     pub sequence: usize,
-    #[serde(rename = "_refnix_size")]
+    #[serde(rename = "_artim_size")]
     pub size: u64,
     #[serde(
-        rename = "_refnix_published_at",
+        rename = "_artim_published_at",
         default,
         serialize_with = "serialize_catalog_timestamp"
     )]
     pub published_at: Option<jiff::Timestamp>,
     #[serde(
-        rename = "_refnix_schema",
+        rename = "_artim_schema",
         default,
         skip_serializing_if = "Option::is_none"
     )]

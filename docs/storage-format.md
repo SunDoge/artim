@@ -28,18 +28,20 @@ An incremental export checks that the destination HEAD identifies an ancestor.
 It copies and verifies the immutable files added after that snapshot, including
 any intermediate snapshots, before advancing the destination HEAD. Files in the
 published baseline are reused by digest under the immutable storage contract.
-Registries using the earlier binary format can be rebuilt from their source manifests.
+Format 2 uses the `_artim_*` catalog fields. To move a format 1 registry or an
+earlier binary registry to format 2, build a new registry from its source
+manifests.
 
 ## Catalogs
 
 Each row is one UTF-8 JSON value terminated by LF.
 
 - `models` contains model metadata, including project-defined JSON fields.
-  `_refnix_id` identifies the record, `_refnix_release_seq` orders published
-  models, and `_refnix_size` gives the sum of installed file bytes.
-  `_refnix_published_at` records the model's first Artim publication as UTC
+  `_artim_id` identifies the record, `_artim_release_seq` orders published
+  models, and `_artim_size` gives the sum of installed file bytes.
+  `_artim_published_at` records the model's first Artim publication as UTC
   RFC 3339 with nine fractional digits for SQL comparisons.
-  An optional `_refnix_schema` carries the exact JSON Schema text.
+  An optional `_artim_schema` carries the exact JSON Schema text.
 - `model_files` has one row per installed model path. A row carries
   `model_id`, `path`, optional `role`, `digest`, `size`, `uri`, and a
   complete `blob` reference with tagged digests and all mirror URIs.

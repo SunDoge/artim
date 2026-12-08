@@ -24,7 +24,7 @@ pub enum Error {
     ReadOnly,
     #[snafu(display("model selection matched {count} rows; expected exactly one"))]
     ModelSelectionCount { count: usize },
-    #[snafu(display("the selected row must include one nonempty string column named _refnix_id"))]
+    #[snafu(display("the selected row must include one nonempty string column named _artim_id"))]
     MissingSelectedModelId,
     #[snafu(display("model catalog is not UTF-8: {source}"))]
     Utf8 { source: std::str::Utf8Error },
@@ -54,12 +54,12 @@ pub(crate) fn model_id(result: &serde_json::Value) -> Result<String, Error> {
         let mut ids = columns
             .iter()
             .enumerate()
-            .filter(|(_, column)| *column == "_refnix_id");
+            .filter(|(_, column)| *column == "_artim_id");
         let (index, _) = ids.next().context(MissingSelectedModelIdSnafu)?;
         ensure!(ids.next().is_none(), MissingSelectedModelIdSnafu);
         &row[index]
     } else {
-        &row["_refnix_id"]
+        &row["_artim_id"]
     };
     id.as_str()
         .filter(|id| !id.trim().is_empty())
@@ -239,7 +239,7 @@ impl Store for Catalog<'_> {
                     && let Value::Map(fields) = &mut value
                 {
                     fields
-                        .entry("_refnix_published_at".into())
+                        .entry("_artim_published_at".into())
                         .or_insert(Value::Null);
                 }
                 Ok((Key::U64(line as u64), vec![value]))
@@ -266,9 +266,9 @@ mod tests {
     #[test]
     fn legacy_rows_have_an_unknown_publication_time() {
         let (plan, _) =
-            prepare("SELECT _refnix_published_at FROM models WHERE _refnix_published_at IS NULL")
+            prepare("SELECT _artim_published_at FROM models WHERE _artim_published_at IS NULL")
                 .unwrap();
-        let rows = select(plan, Some(br#"{"_refnix_id":"model:legacy"}"#), None).unwrap();
+        let rows = select(plan, Some(br#"{"_artim_id":"model:legacy"}"#), None).unwrap();
         assert_eq!(rows["rows"], serde_json::json!([[null]]));
     }
 }

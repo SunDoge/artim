@@ -73,7 +73,7 @@ fn lists_models_with_properties_and_no_names_or_versions() {
     assert!(list.contains("nano") && list.contains("960x960") && list.contains("model:opaque"));
     #[cfg(feature = "sql")]
     {
-        let sql = "SELECT _refnix_id, name, version FROM models WHERE arch = 'yolox' AND model_size = 'nano' AND input_width = 960 AND format = 'onnx'";
+        let sql = "SELECT _artim_id, name, version FROM models WHERE arch = 'yolox' AND model_size = 'nano' AND input_width = 960 AND format = 'onnx'";
         let result: serde_json::Value =
             serde_json::from_str(&success(&registry, &["sql", sql])).unwrap();
         assert_eq!(
@@ -135,7 +135,7 @@ fn imports_huggingface_variants_under_one_checkpoint() {
     success(&registry, &["import", manifest.to_str().unwrap()]);
     success(&registry, &["publish"]);
     let query = "SELECT m.format, m.precision, f.path, f.digest, f.uri
-        FROM models AS m JOIN model_files AS f ON m._refnix_id = f.model_id
+        FROM models AS m JOIN model_files AS f ON m._artim_id = f.model_id
         WHERE m.source_checkpoint_id = 'sentence-transformers/all-MiniLM-L6-v2@1110a243fdf4706b3f48f1d95db1a4f5529b4d41'
         ORDER BY m.format, m.precision, f.path";
     let result: serde_json::Value =
@@ -190,7 +190,7 @@ fn sql_queries_the_pinned_catalog_and_rejects_writes() {
     success(&registry, &["add", path.to_str().unwrap()]);
     success(&registry, &["publish"]);
 
-    let statement = "SELECT _refnix_id, dynamic_batch FROM models WHERE input_width >= 960 ORDER BY _refnix_release_seq";
+    let statement = "SELECT _artim_id, dynamic_batch FROM models WHERE input_width >= 960 ORDER BY _artim_release_seq";
     let query = |args: &[&str]| -> serde_json::Value {
         serde_json::from_str(&success(&registry, args)).unwrap()
     };
@@ -234,7 +234,7 @@ fn publishes_and_queries_s3_snapshot_history() {
     success(&registry, &["add", model.to_str().unwrap()]);
     success(&registry, &["publish-s3", &target]);
     success(&registry, &["publish-s3", &target]);
-    let sql = "SELECT name FROM models ORDER BY _refnix_release_seq";
+    let sql = "SELECT name FROM models ORDER BY _artim_release_seq";
     let both: serde_json::Value =
         serde_json::from_str(&success(&registry, &["sql", sql, "--from", &target])).unwrap();
     let older: serde_json::Value = serde_json::from_str(&success(
@@ -504,7 +504,7 @@ fn local_cli_runs_the_complete_snapshot_workflow() {
     assert_eq!(inspected["published_at"], status["published_at"]);
     #[cfg(feature = "sql")]
     {
-        let sql = "SELECT _refnix_published_at FROM models WHERE _refnix_published_at >= '2000-01-01T00:00:00.000000000Z'";
+        let sql = "SELECT _artim_published_at FROM models WHERE _artim_published_at >= '2000-01-01T00:00:00.000000000Z'";
         let result: serde_json::Value =
             serde_json::from_str(&success(&registry, &["sql", sql])).unwrap();
         let rows = result["rows"].as_array().unwrap();
