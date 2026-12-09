@@ -1,6 +1,6 @@
 use crate::{
-    Algorithm, ArtifactFile, Digest, LocalStore, Model, ModelRecord, ReadStore, blake3,
-    model_group::ModelGroup, store::ObjectVersion,
+    Algorithm, Artifact, ArtifactFile, ArtifactRecord, Digest, LocalStore, ModelRecord, ReadStore,
+    blake3, model_group::ModelGroup, store::ObjectVersion,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
@@ -117,7 +117,7 @@ pub struct GroupRecord {
 
 #[derive(Serialize, Deserialize)]
 #[doc(hidden)]
-pub struct ModelRow {
+pub struct ArtifactRow {
     #[serde(rename = "_artim_id")]
     pub id: String,
     #[serde(rename = "_artim_release_seq")]
@@ -137,7 +137,15 @@ pub struct ModelRow {
     )]
     pub schema: Option<String>,
     #[serde(flatten)]
-    pub model: Model,
+    pub artifact: Artifact,
+}
+
+/// Metadata-only information from the pinned artifact catalog.
+pub struct ArtifactSummary<'a> {
+    pub id: &'a str,
+    pub artifact: &'a crate::Artifact,
+    pub size: u64,
+    pub published_at: Option<jiff::Timestamp>,
 }
 
 fn serialize_catalog_timestamp<S: serde::Serializer>(
@@ -155,6 +163,8 @@ fn serialize_catalog_timestamp<S: serde::Serializer>(
 #[doc(hidden)]
 pub struct FileRow {
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub digest: String,
     pub size: u64,
     pub uri: String,
@@ -320,7 +330,7 @@ type FileMap = HashMap<String, Vec<ArtifactFile>>;
 pub struct SnapshotReader {
     store: Arc<dyn ReadStore>,
     snapshot: Snapshot,
-    models: OnceCell<Vec<ModelRow>>,
+    models: OnceCell<Vec<ArtifactRow>>,
     files: OnceCell<FileMap>,
     groups: OnceCell<Vec<GroupRecord>>,
 }
@@ -386,7 +396,7 @@ impl SnapshotReader {
             .map(Vec::as_slice)
     }
 
-    async fn model_rows(&self) -> Result<&[ModelRow]> {
+    async fn model_rows(&self) -> Result<&[ArtifactRow]> {
         self.models
             .get_or_try_init(|| async { rows("models", &self.model_catalog().await?) })
             .await
@@ -406,30 +416,53 @@ impl SnapshotReader {
             .await
     }
 
-    pub async fn get(&self, id: &str) -> Result<Option<ModelRecord>> {
+    pub async fn get(&self, id: &str) -> Result<Option<ArtifactRecord>> {
         let Some(row) = self.model_rows().await?.iter().find(|row| row.id == id) else {
             return Ok(None);
         };
-        Ok(Some(model_record(row, self.files().await?)))
+        Ok(Some(artifact_record(row, self.files().await?)))
     }
 
-    pub async fn models(&self) -> Result<Vec<ModelRecord>> {
+    pub async fn artifact_summaries(&self) -> Result<Vec<ArtifactSummary<'_>>> {
+        Ok(self
+            .model_rows()
+            .await?
+            .iter()
+            .map(|row| ArtifactSummary {
+                id: &row.id,
+                artifact: &row.artifact,
+                size: row.size,
+                published_at: row.published_at,
+            })
+            .collect())
+    }
+
+    pub async fn artifacts(&self) -> Result<Vec<ArtifactRecord>> {
         let files = self.files().await?;
         Ok(self
             .model_rows()
             .await?
             .iter()
-            .map(|row| model_record(row, files))
+            .map(|row| artifact_record(row, files))
+            .collect())
+    }
+
+    pub async fn models(&self) -> Result<Vec<ModelRecord>> {
+        Ok(self
+            .artifacts()
+            .await?
+            .into_iter()
+            .filter(|record| record.artifact.kind == crate::Artifact::MODEL_KIND)
             .collect())
     }
 }
 
-fn model_record(row: &ModelRow, files: &FileMap) -> ModelRecord {
-    let mut model = row.model.clone();
-    model.files = files.get(&row.id).cloned().unwrap_or_default();
-    ModelRecord {
+fn artifact_record(row: &ArtifactRow, files: &FileMap) -> ArtifactRecord {
+    let mut artifact = row.artifact.clone();
+    artifact.files = files.get(&row.id).cloned().unwrap_or_default();
+    ArtifactRecord {
         id: row.id.clone(),
-        model,
+        artifact,
         schema: row.schema.clone(),
         published_at: row.published_at,
     }

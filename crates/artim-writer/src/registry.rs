@@ -4,7 +4,7 @@ use artim_core::{
     Snapshot, SnapshotReader, blake3,
     model_group::ModelGroup,
     registry::{
-        CatalogTable, Error as ReadError, FileRef, FileRow, GroupRecord, HEAD, Head, ModelRow,
+        ArtifactRow, CatalogTable, Error as ReadError, FileRef, FileRow, GroupRecord, HEAD, Head,
         blob_key, catalog_key, load_snapshot, load_verified, read_head, read_head_versioned,
         snapshot_key,
     },
@@ -168,10 +168,14 @@ impl RegistryWriter {
         Ok(blob_reference(reference))
     }
 
-    pub async fn stage_model(&self, mut record: ModelRecord) -> Result<String> {
+    pub async fn stage_artifact(&self, mut record: artim_core::ArtifactRecord) -> Result<String> {
         validate_model(&record)?;
         record.published_at = None;
         self.stage(Staged::Model { record }).await
+    }
+
+    pub async fn stage_model(&self, record: ModelRecord) -> Result<String> {
+        self.stage_artifact(record).await
     }
 
     pub async fn stage_group(&self, id: String, manifest: ModelGroup) -> Result<String> {
@@ -186,15 +190,19 @@ impl RegistryWriter {
         .await
     }
 
-    pub async fn stage_remove_model(&self, id: String) -> Result<String> {
+    pub async fn stage_remove_artifact(&self, id: String) -> Result<String> {
         ensure!(
             !id.trim().is_empty(),
             InvalidModelSnafu {
                 id,
-                reason: "model ID is empty",
+                reason: "artifact ID is empty",
             }
         );
         self.stage(Staged::RemoveModel { id }).await
+    }
+
+    pub async fn stage_remove_model(&self, id: String) -> Result<String> {
+        self.stage_remove_artifact(id).await
     }
 
     pub async fn stage_remove_group(&self, id: String) -> Result<String> {
@@ -228,7 +236,7 @@ impl RegistryWriter {
         if let Some((_, parent, _, _)) = &current {
             let reader =
                 SnapshotReader::from_snapshot(Arc::new(self.store.clone()), parent.clone());
-            models = reader.models().await?;
+            models = reader.artifacts().await?;
             groups = reader.groups().await?.to_vec();
         }
         let mut model_ids: HashMap<_, _> = models
@@ -262,7 +270,7 @@ impl RegistryWriter {
                 Staged::Model { mut record } => {
                     match model_ids.get(&record.id) {
                         Some(index)
-                            if models[*index].model == record.model
+                            if models[*index].artifact == record.artifact
                                 && models[*index].schema == record.schema =>
                         {
                             continue;
@@ -334,7 +342,7 @@ impl RegistryWriter {
                     group_id: &group.id,
                     model_id: &member.model_id,
                 })?;
-                let files = &models[*index].model.files;
+                let files = &models[*index].artifact.files;
                 ensure!(
                     !files.is_empty()
                         && member.includes_entrypoint(files.iter().map(|file| file.path.as_str())),
@@ -348,7 +356,7 @@ impl RegistryWriter {
                 .manifest
                 .validate_layout(&group.id, |id| {
                     models[model_ids[id]]
-                        .model
+                        .artifact
                         .files
                         .iter()
                         .map(|file| file.path.as_str())
@@ -363,7 +371,7 @@ impl RegistryWriter {
         for (index, record) in models.into_iter().enumerate() {
             let ModelRecord {
                 id,
-                mut model,
+                artifact: mut model,
                 schema,
                 published_at,
             } = record;
@@ -406,6 +414,8 @@ impl RegistryWriter {
                 }
                 let row = FileRow {
                     model_id: id.clone(),
+                    kind: (model.kind != artim_core::Artifact::MODEL_KIND)
+                        .then(|| model.kind.clone()),
                     size: file.blob.size,
                     digest: digest.tagged(),
                     uri: file.blob.uris[0].clone(),
@@ -416,13 +426,13 @@ impl RegistryWriter {
             append_row(
                 &mut model_rows,
                 "models",
-                &ModelRow {
+                &ArtifactRow {
                     id,
                     sequence: index + 1,
                     size,
                     schema,
                     published_at,
-                    model,
+                    artifact: model,
                 },
             )?;
         }
@@ -617,7 +627,7 @@ async fn gc_locked(store: &dyn GcStore, options: GcOptions) -> Result<GcReport> 
                 .await
                 .context(IoSnafu { path: &path })?;
             if let Staged::Model { record } = decode(&path.to_string_lossy(), &bytes)? {
-                reachable.extend(record.model.files.into_iter().flat_map(|file| {
+                reachable.extend(record.artifact.files.into_iter().flat_map(|file| {
                     file.blob
                         .uris
                         .into_iter()
@@ -905,17 +915,31 @@ fn validate_model(record: &ModelRecord) -> Result<()> {
     ensure!(
         !id.trim().is_empty()
             && !record
-                .model
+                .artifact
                 .metadata
                 .keys()
                 .any(|key| key.starts_with("_artim_")),
         InvalidModelSnafu {
             id,
-            reason: "model ID is empty or metadata uses a reserved field",
+            reason: "artifact ID is empty or metadata uses a reserved field",
+        }
+    );
+    let kind = &record.artifact.kind;
+    ensure!(
+        kind.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && kind.bytes().all(|byte| byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'_' | b'-'))
+            && kind != artim_core::Artifact::GROUP_KIND,
+        InvalidModelSnafu {
+            id,
+            reason: format!(
+                "invalid artifact kind {kind:?}; use a lowercase identifier other than group"
+            ),
         }
     );
     let mut paths = HashSet::new();
-    for file in &record.model.files {
+    for file in &record.artifact.files {
         ensure!(
             valid_artifact_path(&file.path)
                 && paths.insert(file.path.to_ascii_lowercase())
@@ -937,7 +961,7 @@ fn validate_model(record: &ModelRecord) -> Result<()> {
                 id: id.clone(),
                 reason: source.to_string(),
             })?;
-        let model = serde_json::to_value(&record.model).context(JsonSnafu { key: id })?;
+        let model = serde_json::to_value(&record.artifact).context(JsonSnafu { key: id })?;
         validator
             .validate(&model)
             .map_err(|source| Error::InvalidJsonSchema {

@@ -1,6 +1,6 @@
 # Registry storage format
 
-The registry stores model metadata and file references as JSON and JSONL.
+The registry stores artifact metadata and file references as JSON and JSONL.
 `HEAD` is the only mutable published key. `staging/` is private to the writer.
 
 ```text
@@ -21,7 +21,7 @@ its parent, its three catalogs, and managed blobs. New snapshots record
 the same snapshot preserves that timestamp. Immutable references use tagged
 `blake3:<hex>` digests. Digests cover the exact stored bytes.
 
-A single writer stages model records and groups, materializes the next catalogs,
+A single writer stages artifact records and groups, materializes the next catalogs,
 writes and verifies referenced files, then replaces `HEAD`. Readers open one
 snapshot at a time. An older snapshot ID resolves through the verified parent chain.
 An incremental export checks that the destination HEAD identifies an ancestor.
@@ -36,26 +36,29 @@ manifests.
 
 Each row is one UTF-8 JSON value terminated by LF.
 
-- `models` contains model metadata, including project-defined JSON fields.
+- `models` stores all artifact metadata, including project-defined JSON fields.
+  An omitted `kind` denotes a model. New non-model records specify their kind.
   `_artim_id` identifies the record, `_artim_release_seq` orders published
-  models, and `_artim_size` gives the sum of installed file bytes.
-  `_artim_published_at` records the model's first Artim publication as UTC
+  artifacts, and `_artim_size` gives the sum of installed file bytes.
+  `_artim_published_at` records the artifact's first Artim publication as UTC
   RFC 3339 with nine fractional digits for SQL comparisons.
   An optional `_artim_schema` carries the exact JSON Schema text.
-- `model_files` has one row per installed model path. A row carries
+- `model_files` has one row per installed artifact path. A row carries
   `model_id`, `path`, optional `role`, `digest`, `size`, `uri`, and a
-  complete `blob` reference with tagged digests and all mirror URIs.
+  complete `blob` reference with tagged digests and all mirror URIs. Non-model
+  rows also store `kind`. SQL exposes these catalogs as `artifacts` and
+  `artifact_files`, with `artifact_id` as the file join key.
 - `groups` carries group IDs, their first Artim `published_at`, and immutable
   installation manifests. A manifest records the mode, runtime, and ordered
   named members. Each member refers to
-  an exact model ID and can declare an entrypoint relative to its own directory.
+  an exact artifact ID and can declare an entrypoint relative to its own directory.
   Publication validates references and entrypoints. Use a new group ID for a
   different combination.
 
 Historical records without timestamps retain an unknown publication time.
 Subsequent snapshots preserve the original value for each existing record.
 
-SQL loads only the two model catalogs used by the statement. Planning loads
+SQL loads only the two artifact catalogs used by the statement. Planning loads
 the selected snapshot's metadata and produces exact component paths, entrypoints,
 file sizes, and digests before any artifact downloads.
 

@@ -2,9 +2,12 @@ use crate::Digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Model {
+pub struct Artifact {
+    /// User-defined artifact type. Existing manifests default to model.
+    #[serde(default = "model_kind", skip_serializing_if = "is_model_kind")]
+    pub kind: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -33,15 +36,53 @@ pub struct Model {
     pub metadata: Map<String, Value>,
 }
 
+impl Default for Artifact {
+    fn default() -> Self {
+        Self {
+            kind: model_kind(),
+            name: String::new(),
+            version: String::new(),
+            precision: String::new(),
+            framework: String::new(),
+            description: String::new(),
+            release_notes: String::new(),
+            variant: String::new(),
+            input_width: 0,
+            input_height: 0,
+            source: None,
+            files: Vec::new(),
+            licenses: Vec::new(),
+            metadata: Map::new(),
+        }
+    }
+}
+
+impl Artifact {
+    pub const MODEL_KIND: &str = "model";
+    pub const GROUP_KIND: &str = "group";
+}
+
+fn model_kind() -> String {
+    Artifact::MODEL_KIND.to_owned()
+}
+
+fn is_model_kind(kind: &String) -> bool {
+    kind == Artifact::MODEL_KIND
+}
+
+pub type Model = Artifact;
+pub type ModelRecord = ArtifactRecord;
+
 fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ModelRecord {
+pub struct ArtifactRecord {
     pub id: String,
-    pub model: Model,
+    #[serde(alias = "model")]
+    pub artifact: Artifact,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     /// The first Artim publication time, assigned by the registry writer.

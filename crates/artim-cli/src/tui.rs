@@ -1,4 +1,4 @@
-use crate::ModelCatalogSource;
+use crate::RegistryReadOptions;
 use artim_core::ModelRecord;
 use crossterm::event::{self, Event};
 use plico::{KeyEvent, KeyPhase, Modifiers, prelude::*};
@@ -21,7 +21,7 @@ use usage_rs::Args;
 #[derive(Debug, Args)]
 pub(super) struct Options {
     #[usage(flatten)]
-    pub(super) source: ModelCatalogSource,
+    pub(super) source: RegistryReadOptions,
     /// Limit the browser to one model name
     #[usage(long)]
     pub(super) name: Option<String>,
@@ -193,10 +193,12 @@ fn view<'frame>(cx: &mut UiContext, widgets: &mut Widgets<'frame>, catalog: &'fr
 }
 
 fn model_table(records: &[ModelRecord]) -> Table<'_> {
-    let show_name = records.iter().any(|record| !record.model.name.is_empty());
+    let show_name = records
+        .iter()
+        .any(|record| !record.artifact.name.is_empty());
     let show_version = records
         .iter()
-        .any(|record| !record.model.version.is_empty());
+        .any(|record| !record.artifact.version.is_empty());
     let mut columns = Vec::new();
     let mut widths = Vec::new();
     if show_name {
@@ -212,7 +214,7 @@ fn model_table(records: &[ModelRecord]) -> Table<'_> {
         .filter(|(key, _)| {
             records
                 .iter()
-                .any(|record| !super::model_property(&record.model, key).is_empty())
+                .any(|record| !super::model_property(&record.artifact, key).is_empty())
         })
         .collect();
     for &(_, label) in &properties {
@@ -223,7 +225,7 @@ fn model_table(records: &[ModelRecord]) -> Table<'_> {
     widths.extend([Constraint::Fill(1); 4]);
 
     let rows = records.iter().map(|record| {
-        let model = &record.model;
+        let model = &record.artifact;
         let mut cells = Vec::with_capacity(columns.len());
         if show_name {
             cells.push(property(&model.name));
@@ -272,7 +274,7 @@ fn panel(title: &'static str, focused: bool) -> Block<'static> {
 
 fn model_details(record: &ModelRecord) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(format!("ID: {}", plain_text(&record.id)))];
-    let model = &record.model;
+    let model = &record.artifact;
     for file in &model.files {
         lines.push(Line::from(format!(
             "{}  {} bytes",
@@ -328,7 +330,7 @@ mod tests {
     fn plico_keyboard_focus_updates_the_selected_model_details() {
         let record = |id: &str, file: &str, size: &str| ModelRecord {
             id: id.into(),
-            model: Model {
+            artifact: Model {
                 precision: "int8".into(),
                 input_width: 960,
                 input_height: 960,

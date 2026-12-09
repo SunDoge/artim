@@ -258,7 +258,7 @@ pub async fn import_model(
     Ok((
         ModelRecord {
             id: object_id,
-            model,
+            artifact: model,
             schema: None,
             published_at: None,
         },

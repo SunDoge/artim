@@ -76,6 +76,11 @@ pub(crate) async fn schema_for_catalogs(
             snapshot_id,
             tables: BTreeMap::from([
                 ("models", describe("models", &models, MODEL_COLUMNS)?),
+                ("artifacts", describe("artifacts", &models, MODEL_COLUMNS)?),
+                (
+                    "artifact_files",
+                    describe("artifact_files", &files, FILE_COLUMNS)?,
+                ),
                 (
                     "model_files",
                     describe("model_files", &files, FILE_COLUMNS)?,
@@ -92,6 +97,7 @@ use ColumnType::{Array, Boolean, Integer, Number, Object, String as Text};
 // The baseline keeps built-in fields visible in empty or sparse catalogs.
 const MODEL_COLUMNS: &[(&str, ColumnType, bool)] = &[
     ("_artim_id", Text, false),
+    ("kind", Text, false),
     ("_artim_release_seq", Integer, false),
     ("_artim_size", Integer, false),
     ("_artim_published_at", Text, false),
@@ -140,7 +146,7 @@ fn describe(
         .iter()
         .map(|(name, ty, optional)| {
             (
-                name.to_string(),
+                sql_column_name(table, name).to_owned(),
                 Observed {
                     types: BTreeSet::from([*ty]),
                     optional_if_empty: *optional,
@@ -149,17 +155,44 @@ fn describe(
             )
         })
         .collect::<BTreeMap<_, _>>();
+    if table == "artifact_files" {
+        columns.insert(
+            "kind".into(),
+            Observed {
+                types: BTreeSet::from([Text]),
+                ..Default::default()
+            },
+        );
+    }
     let mut rows = 0;
-    for row in bytes
+    for (line, row) in bytes
         .split(|byte| *byte == b'\n')
-        .filter(|row| !row.is_empty())
+        .enumerate()
+        .filter(|(_, row)| !row.is_empty())
     {
+        let mut fields: Map<String, Value> = serde_json::from_slice(row).context(RowSnafu {
+            table,
+            row: line + 1,
+        })?;
+        if matches!(table, "models" | "model_files")
+            && fields
+                .get("kind")
+                .is_some_and(|kind| kind.as_str() != Some(artim_core::Artifact::MODEL_KIND))
+        {
+            continue;
+        }
         rows += 1;
-        let fields: Map<String, Value> =
-            serde_json::from_slice(row).context(RowSnafu { table, row: rows })?;
-        let published_at_missing = table == "models" && !fields.contains_key("_artim_published_at");
+        let is_artifact = matches!(table, "models" | "artifacts");
+        if is_artifact || table == "artifact_files" {
+            fields
+                .entry("kind")
+                .or_insert_with(|| Value::String(artim_core::Artifact::MODEL_KIND.into()));
+        }
+        let published_at_missing = is_artifact && !fields.contains_key("_artim_published_at");
         for (name, value) in fields {
-            let column = columns.entry(name).or_default();
+            let column = columns
+                .entry(sql_column_name(table, &name).to_owned())
+                .or_default();
             column.present += 1;
             let ty = match value {
                 Value::Null => {
@@ -203,4 +236,12 @@ fn describe(
         })
         .collect();
     Ok(Table { columns })
+}
+
+fn sql_column_name<'a>(table: &str, name: &'a str) -> &'a str {
+    if table == "artifact_files" && name == "model_id" {
+        "artifact_id"
+    } else {
+        name
+    }
 }

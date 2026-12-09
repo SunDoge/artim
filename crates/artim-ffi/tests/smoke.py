@@ -38,13 +38,16 @@ def load(path):
         "reader_close": [Handle],
         "reader_models": [Handle, Text],
         "reader_groups": [Handle],
+        "reader_artifacts": [Handle],
         "reader_plan": [Handle, Text],
         "reader_pull_model": [Handle, Text, Text],
+        "reader_pull_artifact": [Handle, Text, Text],
         "reader_pull_group": [Handle, Text, Text],
         "writer_open": [Text, OutHandle],
         "writer_close": [Handle],
         "writer_store_blob": [Handle, Text],
         "writer_stage_model": [Handle, Text],
+        "writer_stage_artifact": [Handle, Text],
         "writer_stage_group": [Handle, Text, Text],
         "writer_publish": [Handle],
         "writer_publish_to": [Handle, Text, Text],
@@ -99,12 +102,12 @@ class Handler(SimpleHTTPRequestHandler):
 def stage(lib, writer, identifier, version, name, blob):
     assert call(
         lib,
-        "writer_stage_model",
+        "writer_stage_artifact",
         writer,
         encode(
             {
                 "id": identifier,
-                "model": {
+                "artifact": {
                     "name": "demo",
                     "version": version,
                     "custom_field": 42,
@@ -228,7 +231,8 @@ def exercise(lib, root):
             )
             assert opened["snapshot_id"] == first["snapshot_id"]
             records = call(lib, "reader_models", reader, b'{"min_version":"1.0"}')
-            assert len(records) == 1 and records[0]["model"]["custom_field"] == 42
+            assert len(records) == 1 and records[0]["artifact"]["custom_field"] == 42
+            assert call(lib, "reader_artifacts", reader) == records
             assert not call(lib, "reader_models", reader, b'{"version":"2.0"}')
             call(
                 lib,
@@ -270,7 +274,7 @@ def exercise(lib, root):
             before = len(server.requested)
             call(
                 lib,
-                "reader_pull_model",
+                "reader_pull_artifact",
                 reader,
                 b"model:q4",
                 str(root / "cached").encode(),

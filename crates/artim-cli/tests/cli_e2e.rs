@@ -40,7 +40,7 @@ fn write_model(path: &Path, id: &str, precision: &str) {
 fn write_record(path: &Path, id: &str, model: Model, schema: Option<String>) {
     let record = ModelRecord {
         id: id.into(),
-        model,
+        artifact: model,
         schema,
         published_at: None,
     };
@@ -346,7 +346,7 @@ fn models_match_literal_versions_and_compare_semver_precedence() {
         let mut versions: Vec<_> = documents
             .iter()
             .map(|row| {
-                let version = row["model"]["version"].as_str().unwrap();
+                let version = row["artifact"]["version"].as_str().unwrap();
                 assert_eq!(row["id"], format!("model:demo@{version}"));
                 version.to_owned()
             })
@@ -500,7 +500,7 @@ fn local_cli_runs_the_complete_snapshot_workflow() {
     assert_eq!(inspected["id"], "model:one");
     assert_eq!(inspected["kind"], "model");
     assert_eq!(inspected["snapshot_id"], snapshot);
-    assert_eq!(inspected["model"]["precision"], "int8");
+    assert_eq!(inspected["artifact"]["precision"], "int8");
     assert_eq!(inspected["published_at"], status["published_at"]);
     #[cfg(feature = "sql")]
     {
@@ -697,7 +697,7 @@ files = []
 
 #[test]
 fn cli_generates_manifest_and_config_json_schemas() {
-    for (kind, required_property) in [("manifest", "models"), ("config", "registry")] {
+    for (kind, required_property) in [("manifest", "artifacts"), ("config", "registry")] {
         let output = Command::new(env!("CARGO_BIN_EXE_artim"))
             .args(["schema", kind])
             .output()
@@ -710,4 +710,148 @@ fn cli_generates_manifest_and_config_json_schemas() {
         let schema: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert!(schema["properties"].get(required_property).is_some());
     }
+}
+
+#[test]
+fn publishes_lists_and_installs_non_model_artifacts() {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let payload = dir.path().join("payload");
+    let manifest = dir.path().join("record.json");
+    let group = dir.path().join("group.json");
+    success(&registry, &["init"]);
+    write_model(&manifest, "model:base", "int8");
+    success(&registry, &["add", manifest.to_str().unwrap()]);
+    let first = success(&registry, &["publish"]);
+    let first = first.split_whitespace().next().unwrap();
+
+    std::fs::write(&payload, b"optimizer state").unwrap();
+    let blob: Value = serde_json::from_str(&success(
+        &registry,
+        &["store-blob", payload.to_str().unwrap()],
+    ))
+    .unwrap();
+    for (id, kind, name) in [
+        ("checkpoint:training@1.2", "checkpoint", "training"),
+        ("dataset:training@1.2", "dataset", "training-data"),
+    ] {
+        std::fs::write(
+            &manifest,
+            serde_json::to_vec(&json!({
+                "id": id,
+                "artifact": {
+                    "kind": kind, "name": name, "version": "1.2",
+                    "step": 400, "files": [{ "path": "state.bin", "blob": &blob }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        success(&registry, &["add", manifest.to_str().unwrap()]);
+    }
+
+    std::fs::write(
+        &group,
+        r#"{"mode":"resume","runtime":{"name":"trainer"},"members":[{"name":"checkpoint","artifact_id":"checkpoint:training@1.2","entrypoint":"state.bin"}]}"#,
+    )
+    .unwrap();
+    success(
+        &registry,
+        &["add-group", "group:resume", group.to_str().unwrap()],
+    );
+    success(&registry, &["publish"]);
+
+    let output =
+        |args: &[&str]| -> Value { serde_json::from_str(&success(&registry, args)).unwrap() };
+    let listing = output(&["list", "--json"]);
+    assert_eq!(listing["records"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        output(&["models", "--json"])["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let checkpoint = output(&[
+        "list",
+        "--kind",
+        "checkpoint",
+        "--min-version",
+        "1.1",
+        "--json",
+    ]);
+    assert_eq!(checkpoint["records"][0]["id"], "checkpoint:training@1.2");
+    assert_eq!(checkpoint["records"][0]["artifact"]["step"], 400);
+    assert_eq!(checkpoint["records"][0]["size"], 15);
+    assert_eq!(
+        output(&["list", "--snapshot", first, "--json"])["records"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let inspected = output(&["inspect", "checkpoint:training@1.2", "--json"]);
+    assert_eq!(inspected["kind"], "checkpoint");
+    assert_eq!(inspected["artifact"]["files"][0]["path"], "state.bin");
+    let destination = dir.path().join("installed");
+    let installed = output(&[
+        "pull",
+        "training@1.2",
+        "--output",
+        destination.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(installed["kind"], "checkpoint");
+    assert_eq!(
+        std::fs::read(destination.join("state.bin")).unwrap(),
+        b"optimizer state"
+    );
+    let destination = dir.path().join("installed-group");
+    let installed = output(&[
+        "pull",
+        "--id",
+        "group:resume",
+        "--output",
+        destination.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(installed["kind"], "group");
+    assert_eq!(
+        std::fs::read(destination.join("checkpoint/state.bin")).unwrap(),
+        b"optimizer state"
+    );
+
+    #[cfg(feature = "sql")]
+    {
+        let query = "SELECT a._artim_id, a.kind, a.step, f.path FROM artifacts AS a JOIN artifact_files AS f ON a._artim_id = f.artifact_id WHERE a.kind = 'checkpoint'";
+        assert_eq!(
+            output(&["sql", query])["rows"],
+            json!([["checkpoint:training@1.2", "checkpoint", 400, "state.bin"]])
+        );
+        let schema = output(&["schema", "db"]);
+        assert_eq!(
+            schema["tables"]["artifacts"]["columns"]["kind"]["optional"],
+            false
+        );
+        assert_eq!(
+            schema["tables"]["artifact_files"]["columns"]["artifact_id"]["optional"],
+            false
+        );
+    }
+
+    success(&registry, &["remove", "dataset:training@1.2"]);
+    success(&registry, &["publish"]);
+    assert_eq!(
+        output(&["list", "--kind", "dataset", "--json"])["records"],
+        json!([])
+    );
+    assert_eq!(
+        output(&["list", "--kind", "checkpoint", "--json"])["records"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }

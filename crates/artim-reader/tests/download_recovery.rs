@@ -568,7 +568,7 @@ async fn stage_model(registry: &RegistryWriter, version: &str, files: Vec<Artifa
     registry
         .stage_model(ModelRecord {
             id: format!("model:recovery@{version}"),
-            model,
+            artifact: model,
             schema: None,
             published_at: None,
         })

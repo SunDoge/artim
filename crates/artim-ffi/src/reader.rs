@@ -152,6 +152,18 @@ pub unsafe extern "C" fn artim_reader_models(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn artim_reader_artifacts(reader: *const Reader) -> ArtimResult {
+    api(|| {
+        let reader = unsafe { handle(reader) }?;
+        let records = reader
+            .runtime
+            .block_on(reader.reader.artifacts())
+            .context(ReadSnafu)?;
+        success(&records)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn artim_reader_groups(reader: *const Reader) -> ArtimResult {
     api(|| {
         let reader = unsafe { handle(reader) }?;
@@ -185,13 +197,22 @@ pub unsafe extern "C" fn artim_reader_pull_model(
     model_id: *const c_char,
     directory: *const c_char,
 ) -> ArtimResult {
+    unsafe { artim_reader_pull_artifact(reader, model_id, directory) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn artim_reader_pull_artifact(
+    reader: *const Reader,
+    artifact_id: *const c_char,
+    directory: *const c_char,
+) -> ArtimResult {
     api(|| {
         let reader = unsafe { handle(reader) }?;
-        let id = unsafe { text(model_id, "model_id") }?;
+        let id = unsafe { text(artifact_id, "artifact_id") }?;
         let directory = unsafe { text(directory, "directory") }?;
         let blobs = reader
             .runtime
-            .block_on(reader.reader.download_model(id, directory))
+            .block_on(reader.reader.download_artifact(id, directory))
             .context(ReadSnafu)?;
         success(&blobs)
     })

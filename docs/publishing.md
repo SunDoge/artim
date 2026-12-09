@@ -1,36 +1,42 @@
-# Publishing model artifacts
+# Publishing artifacts
 
-Use a local registry to stage models and groups. Publish the snapshot locally or through a
+Use a local registry to stage artifacts and groups. Publish the snapshot locally or through a
 [remote storage backend](backends.md).
 
 ## Local files and JSON records
 
-A model owns a file manifest. Each entry stores a relative install path and an external
-HTTP mirror or managed blob key. The model record may include extra JSON metadata,
+An artifact owns a file manifest. Each entry stores a relative install path and an external
+HTTP mirror or managed blob key. The artifact record may include extra JSON metadata,
 an optional JSON Schema, provenance, licenses, and release notes.
 
-With a local `weights.safetensors` file, create and publish a model as follows.
+With a local `optimizer.safetensors` file, create and publish a checkpoint as follows.
 `store-blob` streams the file into the registry, computes its BLAKE3 digest,
-and prints the JSON reference for `model.files[].blob`.
+and prints the JSON reference for `artifact.files[].blob`.
 
 ```bash
 artim init ./registry
-blob=$(artim --registry ./registry store-blob ./weights.safetensors)
-cat > model.json <<EOF
+blob=$(artim --registry ./registry store-blob ./optimizer.safetensors)
+cat > checkpoint.json <<EOF
 {
-  "id": "model:tiny@1.0.0",
-  "model": {
-    "name": "tiny",
+  "id": "checkpoint:training@1.0.0",
+  "artifact": {
+    "kind": "checkpoint",
+    "name": "training",
+    "step": 400,
     "version": "1.0.0",
     "format": "safetensors",
-    "files": [{"path": "weights.safetensors", "blob": $blob}]
+    "files": [{"path": "optimizer.safetensors", "blob": $blob}]
   }
 }
 EOF
-artim --registry ./registry add model.json
+artim --registry ./registry add checkpoint.json
 artim --registry ./registry publish
 artim --registry ./registry status
 ```
+
+Use a lowercase `kind` such as `dataset`, `checkpoint`, or a project-defined
+identifier. The default is `model`, and `group` is reserved for installation
+manifests. Existing JSON with a `model` document key can also be staged.
 
 For an external file, supply a relative install `path` and a `blob` object
 containing `size`, `digests` such as `sha256:<hex>`, and `uris`. The import
@@ -48,7 +54,7 @@ Every reference uses a commit-pinned URI and preserves the selected local path:
 # artim.toml -- safe to commit; secrets are never read from this file.
 schema = 1
 
-[[models]]
+[[artifacts]]
 source = "hf://circlestone-labs/Anima@main"
 name = "Anima-Turbo"
 version = "1.1"
@@ -72,7 +78,7 @@ artim --registry ./registry import
 artim --registry ./registry publish
 ```
 
-`artim import --model Anima-Turbo` selects one entry when the manifest declares several models.
+`artim import --artifact Anima-Turbo` selects one entry by name. An `[[artifacts]]` entry can set `kind` to import as another type. Existing `[[models]]` manifests are accepted.
 `import-hf` remains available as the explicit one-off form:
 
 ```bash
@@ -110,7 +116,7 @@ The version then downloads from its own Registry. Use
 
 ## Custom metadata and downloadable variants
 
-Add model-specific fields directly to a `[[models]]` table. The YOLOX example
+Add model-specific fields directly to a `[[artifacts]]` table. The YOLOX example
 records `arch = "yolox"`, `model_size = "nano"` or `"tiny"`, and input dimensions
 as separate fields. It also records whether the ONNX model exposes an NMS threshold
 input. Import preserves these fields in the model's JSON document, so SQL can select
@@ -121,7 +127,7 @@ artim sql "SELECT _artim_id, model_size FROM models WHERE arch = 'yolox' AND exp
 ```
 
 To distribute several formats or quantizations from one checkpoint, declare one
-`[[models]]` entry per downloadable variant. Give the entries the same
+`[[artifacts]]` entry per downloadable variant. Give the entries the same
 `source_checkpoint_id` and set `format` and `precision` independently. Put all
 files needed by one variant in that entry's `files` list, including any external
 ONNX data files or tokenizer configs. The checkpoint ID is a grouping field with
@@ -144,7 +150,7 @@ references such as `#/$defs/...`.
 
 ## Licenses and provenance
 
-To bind a license to a model version, add this table below its `[[models]]` entry:
+To bind a license to a model version, add this table below its `[[artifacts]]` entry:
 
 ```toml
 [[models.licenses]]

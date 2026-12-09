@@ -11,7 +11,7 @@ fn model_object(id: &str) -> ModelRecord {
     };
     ModelRecord {
         id: id.into(),
-        model,
+        artifact: model,
         schema: None,
         published_at: None,
     }

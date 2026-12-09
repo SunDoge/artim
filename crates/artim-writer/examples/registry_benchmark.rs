@@ -16,7 +16,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         registry
             .stage_model(ModelRecord {
                 id: format!("model:{index}"),
-                model: Model {
+                artifact: Model {
                     name: format!("model-{index}"),
                     version: "1.0.0".into(),
                     precision: "int8".into(),

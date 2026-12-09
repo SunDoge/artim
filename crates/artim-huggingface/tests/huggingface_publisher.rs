@@ -11,7 +11,7 @@ fn model_object() -> ModelRecord {
     };
     ModelRecord {
         id: "model:range-test".into(),
-        model,
+        artifact: model,
         schema: None,
         published_at: None,
     }

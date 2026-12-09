@@ -53,7 +53,7 @@ async fn sql_needs_only_head_snapshot_and_catalog_over_http() {
             id: "model:http-sql@1.0.0".into(),
             schema: None,
             published_at: None,
-            model: serde_json::from_value(serde_json::json!({
+            artifact: serde_json::from_value(serde_json::json!({
                 "name":"http-sql", "version":"1.0.0", "format":"onnx", "width":960,
                 "files":[{"path":"runtime/model.onnx", "role":"weight", "blob":blob}],
             }))
@@ -184,7 +184,7 @@ async fn check_variant_downloads(name: &str, version: &str) {
         registry
             .stage_model(ModelRecord {
                 id: id.into(),
-                model,
+                artifact: model,
                 schema: None,
                 published_at: None,
             })
@@ -507,7 +507,7 @@ async fn queries_static_registry_and_downloads_model_with_mirror_fallback() {
     registry
         .stage_model(ModelRecord {
             id: "model:http-demo".into(),
-            model: model.clone(),
+            artifact: model.clone(),
             schema: None,
             published_at: None,
         })
@@ -524,7 +524,7 @@ async fn queries_static_registry_and_downloads_model_with_mirror_fallback() {
     registry
         .stage_model(ModelRecord {
             id: "model:http-demo-aux".into(),
-            model: auxiliary,
+            artifact: auxiliary,
             schema: None,
             published_at: None,
         })
@@ -547,7 +547,7 @@ async fn queries_static_registry_and_downloads_model_with_mirror_fallback() {
     registry
         .stage_model(ModelRecord {
             id: "model:later".into(),
-            model: Model::default(),
+            artifact: Model::default(),
             schema: None,
             published_at: None,
         })

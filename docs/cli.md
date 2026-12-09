@@ -3,7 +3,7 @@
 ## Browse a snapshot in the terminal
 
 Run `artim --registry ./registry tui` for a local registry, or
-`artim tui --from ms://owner/repository` for a remote one. Use `--snapshot <id>`
+`artim --registry ms://owner/repository tui` for a remote one. Use `--snapshot <id>`
 to browse a historical snapshot or `--name <model>` to limit the list. The
 browser shows format, precision, input resolution, and download size. The
 architecture, model size, name, and version columns appear when records declare
@@ -13,25 +13,31 @@ file paths and sizes.
 Use the arrow keys to select a model, Tab to switch to its details, and the
 arrow keys to scroll the details. Press Esc or q to exit.
 
-## List and download model versions
+## List, inspect, and download artifacts
 
-Use `artim models` to list versions, architectures, model sizes, input dimensions,
-and download sizes without fetching weights. This works with a local `--registry`
-or a remote `--from` source.
-For example:
-
-```bash
-artim models --from ms://owner/repository
-artim models --name encoder --min-version 1.10
-```
-
-`--version` matches the stored string exactly, including labels such as `nano-960`.
-`--min-version` includes versions at or above the threshold in SemVer precedence.
-It accepts short versions such as `1.2` and skips labels with no SemVer precedence.
+Use the global `--registry` option with a local directory, HTTP(S) URL,
+`ms://owner/repository[@revision]`, or an `s3://` URL with the S3 feature.
+`list` shows artifact records and installation groups. It reads catalog
+metadata without opening any blobs. Kinds are publisher-defined identifiers
+such as `model`, `dataset`, or `checkpoint`. `group` identifies an installation
+manifest.
 
 ```bash
-artim pull Anima-Turbo@1.1
+artim --registry "$registry_url" list --json
+artim --registry "$registry_url" list --kind checkpoint --min-version 1.10
+artim --registry "$registry_url" inspect "$artifact_id" --json
+artim --registry "$registry_url" pull --id "$artifact_id"
+artim --registry "$registry_url" pull training@1.2
 ```
+
+`inspect --json` returns the artifact kind, ID, snapshot ID, and full document
+under `artifact`. Use the ID when several artifacts share a name and version.
+`pull --id` also accepts group IDs. The `models` view offers a table with model
+properties such as architecture, input dimensions, and precision.
+
+`--version` matches stored text exactly. `--min-version` compares SemVer
+precedence, accepts short versions such as `1.2`, and skips labels without SemVer
+precedence. Version filters apply to artifacts.
 
 Use `--snapshot <id>` to select an older snapshot through the verified parent chain.
 
@@ -41,31 +47,32 @@ Remote publication shows upload progress on terminal stderr. Hugging Face report
 logical bytes processed for a commit, while ModelScope LFS and S3 show per-file
 progress. Verification and the final `HEAD` update have their own status messages.
 
-## SQL model catalog
+## SQL artifact catalog
 
-Each snapshot points to content-addressed JSONL catalogs. The SQL interface exposes two tables. `models` contains
-one row per downloadable variant and exposes project-defined fields. `model_files`
-contains one row per installed path, with `model_id`, `path`, `digest`, `size`,
-`uri`, and an optional `role`. Artim downloads only the catalogs used by a query.
-`pull` resolves a model's file rows from the same pinned snapshot.
+Each snapshot points to content-addressed JSONL catalogs. `artifacts` exposes
+one row per artifact, with `kind` and project-defined fields. `artifact_files`
+contains one row per installed path, with `artifact_id`, `kind`, `path`,
+`digest`, `size`, `uri`, and an optional `role`. The older `models` and
+`model_files` tables select model records alone and use `model_id` on file rows.
+Artim downloads only the catalogs used by a query.
 
 ```bash
 cargo build --release -p artim-cli
 
 artim --registry ./registry sql \
-  "SELECT name, version, _artim_size FROM models WHERE input_width = 960 AND format = 'onnx' ORDER BY _artim_release_seq DESC LIMIT 5"
+  "SELECT name, version, _artim_size FROM artifacts WHERE input_width = 960 AND format = 'onnx' ORDER BY _artim_release_seq DESC LIMIT 5"
 
-artim sql --from https://cdn.example.com/artim \
-  "SELECT name, version FROM models ORDER BY _artim_release_seq DESC"
+artim --registry https://cdn.example.com/artim sql \
+  "SELECT name, version FROM artifacts ORDER BY _artim_release_seq DESC"
 
-artim sql "SELECT model_id, path, digest FROM model_files WHERE path = 'tokenizer.json'"
+artim sql "SELECT artifact_id, path, digest FROM artifact_files WHERE path = 'tokenizer.json'"
 ```
 
 Use `--snapshot <id>` to pin a historical catalog. `_artim_release_seq` orders
 records by publication. `_artim_published_at` is UTC RFC 3339 text with nine
 fractional digits, or `NULL` for records published before timestamps were stored.
 `version` is text in SQL. For semantic version comparisons,
-use `artim models --min-version 1.10`. The CLI enables SQL by default. Build it with
+use `artim list --min-version 1.10`. The CLI enables SQL by default. Build it with
 `--no-default-features` for a version without GlueSQL. The HTTP reader SDK defaults
 to SQL off. Enable `artim-reader/sql` to use `ReaderBuilder::sql` in Rust.
 
@@ -73,7 +80,7 @@ Export the tables and columns available in one snapshot as JSON.
 
 ```bash
 artim --registry ./registry schema db --output schema.json
-artim schema db --from https://cdn.example.com/artim --snapshot "$snapshot_id"
+artim --registry https://cdn.example.com/artim schema db --snapshot "$snapshot_id"
 ```
 
 The export includes its format `version`, the `snapshot_id`, and a `tables` map.
@@ -89,8 +96,8 @@ To select and download from the same snapshot in one command, pass a read-only
 query that returns exactly one row containing `_artim_id`:
 
 ```bash
-artim pull --from ms://owner/repository \
-  --sql "SELECT _artim_id FROM models WHERE exposes_nms_threshold = TRUE"
+artim --registry ms://owner/repository pull \
+  --sql "SELECT _artim_id FROM artifacts WHERE exposes_nms_threshold = TRUE"
 ```
 
 After publishing the updated [YOLOX example](../examples/yolox-manga-text-detection/artim.toml)
@@ -98,7 +105,7 @@ to a local registry, select a model by architecture, model size, and resolution.
 
 ```bash
 artim --registry ./registry pull \
-  --sql "SELECT _artim_id FROM models WHERE arch = 'yolox' AND model_size = 'tiny' AND input_width = 960 AND input_height = 960 AND format = 'onnx'"
+  --sql "SELECT _artim_id FROM artifacts WHERE arch = 'yolox' AND model_size = 'tiny' AND input_width = 960 AND input_height = 960 AND format = 'onnx'"
 ```
 
 ## Groups and installation plans
@@ -106,10 +113,10 @@ artim --registry ./registry pull \
 Set `snapshot_id` to the value returned by `artim plan` before pulling.
 
 ```bash
-artim groups --from https://cdn.example.com/my-registry
-artim plan --group group:vision-q4@1 --from https://cdn.example.com/my-registry
-artim pull --group group:vision-q4@1 --snapshot "$snapshot_id" \
-  --from https://cdn.example.com/my-registry --output ./models/vision-q4
+artim --registry https://cdn.example.com/my-registry list --kind group
+artim --registry https://cdn.example.com/my-registry plan --group group:vision-q4@1
+artim --registry https://cdn.example.com/my-registry pull \
+  --id group:vision-q4@1 --snapshot "$snapshot_id" --output ./models/vision-q4
 ```
 
 `groups` and `plan` print JSON. The plan includes `snapshot_id`, installed paths,

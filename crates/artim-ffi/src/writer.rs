@@ -1,9 +1,9 @@
 #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
 use crate::Result;
 use crate::{ArtimResult, api, close, handle, init_handle, input, runtime, success, text};
+use artim_core::{ArtifactRecord, model_group::ModelGroup};
 #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
 use artim_core::{LocalStore, Snapshot, registry::read_head};
-use artim_core::{ModelRecord, model_group::ModelGroup};
 use artim_writer::RegistryWriter;
 #[cfg(any(feature = "huggingface", feature = "modelscope", feature = "s3"))]
 use serde::{Deserialize, Serialize};
@@ -112,15 +112,23 @@ pub unsafe extern "C" fn artim_writer_stage_model(
     writer: *const Writer,
     record_json: *const c_char,
 ) -> ArtimResult {
+    unsafe { artim_writer_stage_artifact(writer, record_json) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn artim_writer_stage_artifact(
+    writer: *const Writer,
+    record_json: *const c_char,
+) -> ArtimResult {
     api(|| {
         let writer = unsafe { handle(writer) }?;
-        let record: ModelRecord = input(
-            unsafe { text(record_json, "model record") }?,
-            "model record",
+        let record: ArtifactRecord = input(
+            unsafe { text(record_json, "artifact record") }?,
+            "artifact record",
         )?;
         let id = writer
             .runtime
-            .block_on(writer.writer.stage_model(record))
+            .block_on(writer.writer.stage_artifact(record))
             .context(WriteSnafu)?;
         success(&id)
     })

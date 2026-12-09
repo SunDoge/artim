@@ -2,8 +2,8 @@
 //! downloading model blobs from their declared mirrors.
 
 use artim_core::{
-    Algorithm, ArtifactFile, BlobRef, Digest, LocalStore, Model, ModelRecord, ObjectStore,
-    ReadStore, Snapshot, SnapshotReader, store::Error as StoreError,
+    Algorithm, ArtifactFile, ArtifactRecord, BlobRef, Digest, LocalStore, Model, ModelRecord,
+    ObjectStore, ReadStore, Snapshot, SnapshotReader, store::Error as StoreError,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -77,11 +77,11 @@ pub enum Error {
     #[cfg(feature = "sql")]
     #[snafu(transparent)]
     SqlSchema { source: sql_schema::Error },
-    #[snafu(display("model object {id:?} was not found"))]
+    #[snafu(display("artifact {id:?} was not found"))]
     ModelNotFound { id: String },
     #[snafu(transparent)]
     GroupPlan { source: group_plan::Error },
-    #[snafu(display("multiple model objects matched {name:?} version {version:?}"))]
+    #[snafu(display("multiple artifacts matched {name:?} version {version:?}"))]
     AmbiguousModelVersion { name: String, version: String },
     #[snafu(display(
         "invalid minimum version {version:?}: {source}; use an exact version for labels"
@@ -95,7 +95,7 @@ pub enum Error {
         source: serde_json::Error,
         id: String,
     },
-    #[snafu(display("model object {id:?} has no artifact files"))]
+    #[snafu(display("artifact {id:?} has no files"))]
     NoModelFiles { id: String },
     #[snafu(display("model artifact path {path:?} is invalid: {reason}"))]
     InvalidArtifactPath { path: String, reason: String },
@@ -105,8 +105,10 @@ pub enum Error {
     UnsafeDownloadPath { path: PathBuf },
     #[snafu(display("blob has no digest"))]
     MissingDigest,
-    #[snafu(display("blob has no HTTP(S) mirror"))]
+    #[snafu(display("blob has no supported mirror"))]
     MissingHttpMirror,
+    #[snafu(display("could not read registry blob {key}: {source}"))]
+    BlobStore { source: StoreError, key: String },
     #[snafu(display("all mirrors failed for blob {digest}: {last_error}"))]
     MirrorsFailed { digest: String, last_error: String },
     #[snafu(display("downloaded blob size {actual} differs from declared size {expected}"))]
@@ -162,6 +164,15 @@ impl ModelVersionFilter {
         parse_version(version)
             .map(Self::AtLeast)
             .context(InvalidMinimumVersionSnafu { version })
+    }
+
+    pub fn matches(&self, version: &str) -> bool {
+        match self {
+            Self::Exact(expected) => version == expected,
+            Self::AtLeast(minimum) => {
+                parse_version(version).is_ok_and(|version| version.cmp_precedence(minimum).is_ge())
+            }
+        }
     }
 }
 
@@ -261,12 +272,14 @@ pub struct ArtimReader {
     blob_cache: blob_cache::BlobCache,
     download_callback: Option<DownloadCallback>,
     file_url: Option<FileUrl>,
+    blob_store: Option<Arc<dyn ReadStore>>,
 }
 
 #[derive(Clone, Debug)]
 struct Mirror {
     uri: String,
     registry_origin: bool,
+    store_key: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -322,8 +335,30 @@ impl ArtimReader {
         self.reader.snapshot()
     }
 
-    pub async fn get(&self, id: &str) -> Result<Option<ModelRecord>> {
+    pub async fn get(&self, id: &str) -> Result<Option<ArtifactRecord>> {
         self.reader.get(id).await.context(RegistrySnafu)
+    }
+
+    pub async fn artifact_summaries(
+        &self,
+    ) -> Result<Vec<artim_core::registry::ArtifactSummary<'_>>> {
+        self.reader
+            .artifact_summaries()
+            .await
+            .context(RegistrySnafu)
+    }
+
+    pub async fn artifacts(&self) -> Result<Vec<ArtifactRecord>> {
+        self.reader.artifacts().await.context(RegistrySnafu)
+    }
+
+    pub async fn groups(&self) -> Result<&[artim_core::registry::GroupRecord]> {
+        self.reader.groups().await.context(RegistrySnafu)
+    }
+
+    #[cfg(feature = "sql")]
+    pub async fn database_schema(&self) -> Result<sql_schema::DatabaseSchema> {
+        sql_schema::schema_for_catalogs(&self.reader.catalogs()).await
     }
 
     /// Execute one read-only SQL query against the pinned catalogs.
@@ -334,8 +369,13 @@ impl ArtimReader {
 
     /// Select exactly one model by its `_artim_id` in the pinned snapshot.
     #[cfg(feature = "sql")]
-    pub async fn select_model_id(&self, query: &str) -> Result<String> {
+    pub async fn select_artifact_id(&self, query: &str) -> Result<String> {
         sql::model_id(&self.sql(query).await?).context(SqlSnafu)
+    }
+
+    #[cfg(feature = "sql")]
+    pub async fn select_model_id(&self, query: &str) -> Result<String> {
+        self.select_artifact_id(query).await
     }
 
     /// List every immutable model version in the pinned Snapshot.
@@ -377,6 +417,16 @@ impl ArtimReader {
         find_models(&self.reader, name, filter).await
     }
 
+    pub async fn find_artifact_version(&self, name: &str, version: &str) -> Result<ArtifactRecord> {
+        let matches = self
+            .artifacts()
+            .await?
+            .into_iter()
+            .filter(|record| record.artifact.name == name && record.artifact.version == version)
+            .collect();
+        select_exact_model(matches, name, version)
+    }
+
     /// Download one exact version of a logical model.
     pub async fn download_model_version(
         &self,
@@ -392,13 +442,13 @@ impl ArtimReader {
     /// Read the exact model manifest, including provenance and license documents,
     /// without downloading artifact files.
     pub async fn model_manifest(&self, name: &str, version: &str) -> Result<Model> {
-        Ok(self.exact_model_object(name, version).await?.model)
+        Ok(self.exact_model_object(name, version).await?.artifact)
     }
 
     /// Read the complete model document, including project-defined fields.
     pub async fn model_document(&self, name: &str, version: &str) -> Result<serde_json::Value> {
         let record = self.exact_model_object(name, version).await?;
-        serde_json::to_value(&record.model).context(InvalidModelDocumentSnafu { id: record.id })
+        serde_json::to_value(&record.artifact).context(InvalidModelDocumentSnafu { id: record.id })
     }
 
     async fn exact_model_object(&self, name: &str, version: &str) -> Result<ModelRecord> {
@@ -474,7 +524,7 @@ impl ArtimReader {
     /// Download every file declared by the model.
     /// Each blob uses mirror fallback and is atomically installed only after
     /// its declared size and all declared digests have been verified.
-    pub async fn download_model(
+    pub async fn download_artifact(
         &self,
         id: &str,
         destination: impl AsRef<Path>,
@@ -489,6 +539,14 @@ impl ArtimReader {
             .download_model_object(&object, destination.as_ref())
             .await?
             .blobs)
+    }
+
+    pub async fn download_model(
+        &self,
+        id: &str,
+        destination: impl AsRef<Path>,
+    ) -> Result<Vec<DownloadedBlob>> {
+        self.download_artifact(id, destination).await
     }
 
     async fn download_model_object(
@@ -633,7 +691,13 @@ impl ArtimReader {
                 uri: mirror.uri.clone(),
                 attempt,
             });
-            match self.download_mirror(&context, &mirror, attempt).await {
+            let result = if mirror.store_key {
+                self.download_stored_blob(&context, &mirror.uri, attempt)
+                    .await
+            } else {
+                self.download_mirror(&context, &mirror, attempt).await
+            };
+            match result {
                 Ok(()) => {
                     let _ = self.blob_cache.remember(&context).await;
                     return Ok(self.completed_blob(&context, primary, mirror.uri));
@@ -655,6 +719,87 @@ impl ArtimReader {
             last_error,
         }
         .fail()
+    }
+
+    async fn download_stored_blob(
+        &self,
+        context: &FileDownloadContext<'_>,
+        key: &str,
+        attempt: usize,
+    ) -> Result<()> {
+        let mut input = self
+            .blob_store
+            .as_ref()
+            .expect("store mirror has a store")
+            .open(key)
+            .await
+            .context(BlobStoreSnafu { key })?;
+        let parent = context.target.parent().unwrap_or_else(|| Path::new("."));
+        let (file, temporary) = tempfile::NamedTempFile::new_in(parent)
+            .context(IoSnafu {
+                operation: "creating temporary blob",
+                path: parent,
+            })?
+            .into_parts();
+        let mut output = tokio::fs::File::from_std(file);
+        let mut size = 0;
+        let mut sha256 = Sha256::new();
+        let mut blake3 = blake3::Hasher::new();
+        let mut buffer = vec![0; 1024 * 1024];
+        loop {
+            let read = input.read(&mut buffer).await.context(IoSnafu {
+                operation: "reading registry blob",
+                path: key,
+            })?;
+            if read == 0 {
+                break;
+            }
+            size += read as u64;
+            ensure!(
+                size <= context.expected_size,
+                SizeMismatchSnafu {
+                    expected: context.expected_size,
+                    actual: size,
+                }
+            );
+            let bytes = &buffer[..read];
+            sha256.update(bytes);
+            blake3.update(bytes);
+            output.write_all(bytes).await.context(IoSnafu {
+                operation: "writing temporary blob",
+                path: &temporary,
+            })?;
+            self.emit(DownloadEvent::Progress {
+                object_id: context.object_id.to_owned(),
+                path: context.relative_path.to_owned(),
+                uri: key.to_owned(),
+                attempt,
+                downloaded_bytes: size,
+                total_bytes: context.expected_size,
+            });
+        }
+        ensure!(
+            size == context.expected_size,
+            SizeMismatchSnafu {
+                expected: context.expected_size,
+                actual: size,
+            }
+        );
+        verify_download_digests(context.digests, &sha256, &blake3)?;
+        set_executable(&output, &temporary, context.executable).await?;
+        output.sync_all().await.context(IoSnafu {
+            operation: "syncing temporary blob",
+            path: &temporary,
+        })?;
+        drop(output);
+        temporary
+            .persist(context.target)
+            .map_err(|error| error.error)
+            .context(IoSnafu {
+                operation: "installing verified blob",
+                path: context.target,
+            })?;
+        Ok(())
     }
 
     fn completed_blob(
@@ -847,8 +992,19 @@ impl ArtimReader {
         if uri.starts_with("https://") || uri.starts_with("http://") {
             return Some(Mirror {
                 uri: uri.to_owned(),
-                registry_origin: self.file_url.is_none() && uri.starts_with(&self.base_url),
+                registry_origin: !self.base_url.is_empty() && uri.starts_with(&self.base_url),
+                store_key: false,
             });
+        }
+        if self.blob_store.is_some() {
+            // Only content-addressed managed registry keys may use direct store access.
+            let digest = uri.strip_prefix("blobs/blake3/")?;
+            return (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then(|| Mirror {
+                    uri: uri.to_owned(),
+                    registry_origin: false,
+                    store_key: true,
+                });
         }
         let relative = uri.trim_start_matches('/');
         (!relative.is_empty() && !relative.split('/').any(|part| part == "..")).then(|| Mirror {
@@ -857,6 +1013,7 @@ impl ArtimReader {
                 |file_url| file_url(relative),
             ),
             registry_origin: true,
+            store_key: false,
         })
     }
 
@@ -977,6 +1134,22 @@ impl ReaderBuilder {
         .await
     }
 
+    /// Open a registry whose managed blobs can be streamed directly from its store.
+    pub async fn open_direct_store(self, store: Arc<dyn ReadStore>) -> Result<ArtimReader> {
+        let client = build_client(None, self.proxy.as_deref())?;
+        let mut reader = self
+            .finish_open(
+                Arc::clone(&store),
+                String::new(),
+                client.clone(),
+                client,
+                None,
+            )
+            .await?;
+        reader.blob_store = Some(store);
+        Ok(reader)
+    }
+
     async fn finish_open(
         self,
         store: Arc<dyn ReadStore>,
@@ -985,7 +1158,7 @@ impl ReaderBuilder {
         blob_client: Client,
         file_url: Option<FileUrl>,
     ) -> Result<ArtimReader> {
-        let cache_key = if file_url.is_some() {
+        let cache_key = if base_url.is_empty() {
             &self.base_url
         } else {
             &base_url
@@ -1004,6 +1177,7 @@ impl ReaderBuilder {
             blob_cache,
             download_callback: self.download_callback,
             file_url,
+            blob_store: None,
         })
     }
 }
@@ -1110,7 +1284,7 @@ fn normalize_base_url(value: &str) -> Result<String> {
 }
 
 fn model_version(object: &ModelRecord) -> Result<ModelVersion> {
-    let model = &object.model;
+    let model = &object.artifact;
     let files = manifest_file_metadata(model)?;
     let total_size = files.iter().map(|file| file.size).sum();
     Ok(ModelVersion {
@@ -1132,7 +1306,7 @@ fn model_version(object: &ModelRecord) -> Result<ModelVersion> {
 fn prepare_model(object: &ModelRecord) -> Result<PreparedModel> {
     let metadata = model_version(object)?;
     let files = object
-        .model
+        .artifact
         .files
         .iter()
         .map(|file| ManifestFile {
@@ -1454,14 +1628,9 @@ pub async fn find_models(
     Ok(models
         .into_iter()
         .filter(|record| {
-            let model = &record.model;
+            let model = &record.artifact;
             name.is_none_or(|name| model.name == name)
-                && match filter {
-                    Some(ModelVersionFilter::Exact(expected)) => model.version == *expected,
-                    Some(ModelVersionFilter::AtLeast(minimum)) => parse_version(&model.version)
-                        .is_ok_and(|version| version.cmp_precedence(minimum).is_ge()),
-                    None => true,
-                }
+                && filter.is_none_or(|filter| filter.matches(&model.version))
         })
         .collect())
 }

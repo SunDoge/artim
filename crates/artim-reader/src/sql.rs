@@ -1,4 +1,4 @@
-//! Read-only SQL over the verified model and file catalogs.
+//! Read-only SQL over the verified artifact and file catalogs.
 
 use artim_core::{
     ReadStore,
@@ -22,15 +22,15 @@ use snafu::{OptionExt, ResultExt, Snafu, ensure};
 pub enum Error {
     #[snafu(display("expected one read-only SELECT statement"))]
     ReadOnly,
-    #[snafu(display("model selection matched {count} rows; expected exactly one"))]
+    #[snafu(display("artifact selection matched {count} rows; expected exactly one"))]
     ModelSelectionCount { count: usize },
     #[snafu(display("the selected row must include one nonempty string column named _artim_id"))]
     MissingSelectedModelId,
-    #[snafu(display("model catalog is not UTF-8: {source}"))]
+    #[snafu(display("artifact catalog is not UTF-8: {source}"))]
     Utf8 { source: std::str::Utf8Error },
-    #[snafu(display("model catalog SQL: {source}"))]
+    #[snafu(display("artifact catalog SQL: {source}"))]
     Engine { source: GlueError },
-    #[snafu(display("model catalog SQL task failed: {source}"))]
+    #[snafu(display("artifact catalog SQL task failed: {source}"))]
     Join { source: tokio::task::JoinError },
     #[snafu(display("could not encode SQL result as JSON: {source}"))]
     EncodeResult { source: serde_json::Error },
@@ -122,8 +122,8 @@ impl VisitorMut for Tables {
 
     fn visit_source(&mut self, source: &mut SourcePlan) -> Result<(), Self::Error> {
         if let SourcePlan::Table(table) = source {
-            self.models |= table.name == "models";
-            self.files |= table.name == "model_files";
+            self.models |= matches!(table.name.as_str(), "artifacts" | "models");
+            self.files |= matches!(table.name.as_str(), "artifact_files" | "model_files");
         }
         walk_source_mut(self, source)
     }
@@ -188,8 +188,8 @@ struct Catalog<'a> {
 impl<'a> Catalog<'a> {
     fn data(&self, table: &str) -> Option<&'a str> {
         match table {
-            "models" => self.models,
-            "model_files" => self.files,
+            "artifacts" | "models" => self.models,
+            "artifact_files" | "model_files" => self.files,
             _ => None,
         }
     }
@@ -212,6 +212,8 @@ impl Store for Catalog<'_> {
             .fetch_schema("models")?
             .into_iter()
             .chain(self.fetch_schema("model_files")?)
+            .chain(self.fetch_schema("artifacts")?)
+            .chain(self.fetch_schema("artifact_files")?)
             .collect())
     }
 
@@ -230,21 +232,37 @@ impl Store for Catalog<'_> {
             .data(table)
             .ok_or_else(|| GlueError::StorageMsg(format!("unknown table {table:?}")))?;
         let table = table.to_owned();
-        Ok(Box::new(data.lines().enumerate().map(
-            move |(line, row)| {
-                let mut value = Value::parse_json_map(row).map_err(|source| {
-                    GlueError::StorageMsg(format!("{table} JSONL line {}: {source}", line + 1))
-                })?;
-                if table == "models"
-                    && let Value::Map(fields) = &mut value
+        Ok(Box::new(data.lines().enumerate().filter_map(move |(line, row)| {
+            let mut value = match Value::parse_json_map(row) {
+                Ok(value) => value,
+                Err(source) => return Some(Err(GlueError::StorageMsg(format!(
+                    "{table} JSONL line {}: {source}", line + 1
+                )))),
+            };
+            if let Value::Map(fields) = &mut value {
+                if matches!(table.as_str(), "models" | "model_files")
+                    && fields.get("kind").is_some_and(|kind| {
+                        !matches!(kind, Value::Str(value) if value == artim_core::Artifact::MODEL_KIND)
+                    })
                 {
-                    fields
-                        .entry("_artim_published_at".into())
-                        .or_insert(Value::Null);
+                    return None;
                 }
-                Ok((Key::U64(line as u64), vec![value]))
-            },
-        )))
+                match table.as_str() {
+                    "artifacts" | "models" => {
+                        fields.entry("_artim_published_at".into()).or_insert(Value::Null);
+                        fields.entry("kind".into()).or_insert_with(|| Value::Str(artim_core::Artifact::MODEL_KIND.into()));
+                    }
+                    "artifact_files" => {
+                        if let Some(id) = fields.remove("model_id") {
+                            fields.insert("artifact_id".into(), id);
+                        }
+                        fields.entry("kind".into()).or_insert_with(|| Value::Str(artim_core::Artifact::MODEL_KIND.into()));
+                    }
+                    _ => {}
+                }
+            }
+            Some(Ok((Key::U64(line as u64), vec![value])))
+        })))
     }
 }
 

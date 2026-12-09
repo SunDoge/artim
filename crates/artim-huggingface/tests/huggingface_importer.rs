@@ -21,7 +21,7 @@ async fn unchanged_tokenizer_keeps_its_digest_across_pinned_revisions() {
             })
             .await
             .unwrap();
-        let model = imported.object.model;
+        let model = imported.object.artifact;
         let blob = &model.files[0].blob;
         assert_eq!(imported.commit_oid, revision);
         assert_eq!(blob.size, 466_247);
@@ -73,7 +73,7 @@ async fn imports_commit_pinned_anima_runtime_without_downloading_weights() {
         imported.commit_oid,
         "6e0b2da2112573380abfb6a1435a60a994b254f2"
     );
-    let model = imported.object.model;
+    let model = imported.object.artifact;
     assert_eq!(model.files.len(), 3);
     assert_eq!(
         model

@@ -13,7 +13,7 @@ use std::sync::Arc;
 fn model(id: &str) -> ModelRecord {
     ModelRecord {
         id: id.into(),
-        model: Model::default(),
+        artifact: Model::default(),
         schema: None,
         published_at: None,
     }
@@ -81,7 +81,7 @@ async fn publication_is_idempotent_and_readers_stay_pinned() {
         std::slice::from_ref(&first_model)
     );
     let mut conflict = first_model;
-    conflict.model.name = "updated".into();
+    conflict.artifact.name = "updated".into();
     writer.stage_model(conflict).await.unwrap();
     assert!(matches!(
         writer.publish().await,
@@ -142,7 +142,7 @@ async fn verifies_managed_blob_before_replacing_head() {
     let mut record = model("model:managed");
     let blob = writer.store_blob(b"weights").await.unwrap();
     let path = root.path().join(&blob.uris[0]);
-    record.model.files.push(ArtifactFile {
+    record.artifact.files.push(ArtifactFile {
         path: "weights.bin".into(),
         blob,
         ..Default::default()
@@ -326,7 +326,7 @@ async fn export_reuses_published_blobs_and_copies_intermediate_snapshots() {
         .unwrap();
     let blob_key = blob.uris[0].clone();
     let mut original = model("model:original");
-    original.model.files.push(ArtifactFile {
+    original.artifact.files.push(ArtifactFile {
         path: "weights.bin".into(),
         blob,
         ..Default::default()
@@ -416,7 +416,7 @@ async fn export_reports_progress_and_completes_only_after_head_is_written() {
     let bytes = b"managed weights";
     let blob = source.store_blob(bytes).await.unwrap();
     let key = blob.uris[0].clone();
-    record.model.files.push(ArtifactFile {
+    record.artifact.files.push(ArtifactFile {
         path: "weights.bin".into(),
         blob,
         ..Default::default()
@@ -514,7 +514,7 @@ async fn streams_managed_blob_and_rejects_corruption_without_advancing_head() {
 
     let key = blob.uris[0].clone();
     let mut record = model("model:large");
-    record.model.files.push(ArtifactFile {
+    record.artifact.files.push(ArtifactFile {
         path: "weights.bin".into(),
         blob,
         ..Default::default()
@@ -726,13 +726,13 @@ async fn remove_compact_and_gc_reclaims_unreferenced_blobs_and_snapshots() {
     let orphan_blob = writer.store_blob(b"never-published-orphan").await.unwrap();
 
     let mut kept = model("model:keep");
-    kept.model.files.push(ArtifactFile {
+    kept.artifact.files.push(ArtifactFile {
         path: "keep.bin".into(),
         blob: kept_blob.clone(),
         ..Default::default()
     });
     let mut dropped = model("model:drop");
-    dropped.model.files.push(ArtifactFile {
+    dropped.artifact.files.push(ArtifactFile {
         path: "drop.bin".into(),
         blob: dropped_blob.clone(),
         ..Default::default()
@@ -864,7 +864,7 @@ async fn gc_preserves_staged_weights_and_rejects_an_unrepresentable_age() {
     let staged = writer.store_blob(b"staged").await.unwrap();
     let orphan = writer.store_blob(b"orphan").await.unwrap();
     let mut candidate = model("model:staged");
-    candidate.model.files.push(ArtifactFile {
+    candidate.artifact.files.push(ArtifactFile {
         path: "weights.bin".into(),
         blob: staged.clone(),
         ..Default::default()

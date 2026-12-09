@@ -172,7 +172,7 @@ pub(crate) async fn resolve_group(
             model_id: &member.model_id,
         })?;
         let source_files = object
-            .model
+            .artifact
             .files
             .iter()
             .map(|file| file.path.clone())

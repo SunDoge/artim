@@ -63,8 +63,11 @@ ArtimResult artim_reader_close(ArtimReader *reader);
 /* Returns model records. The optional filter supports name and either a
  * version (exact string) or min_version (SemVer). */
 ArtimResult artim_reader_models(const ArtimReader *reader, const char *filter_json);
+ArtimResult artim_reader_artifacts(const ArtimReader *reader);
 ArtimResult artim_reader_groups(const ArtimReader *reader);
 ArtimResult artim_reader_plan(const ArtimReader *reader, const char *group_id);
+ArtimResult artim_reader_pull_artifact(const ArtimReader *reader, const char *artifact_id,
+                                       const char *directory);
 ArtimResult artim_reader_pull_model(const ArtimReader *reader, const char *model_id,
                                     const char *directory);
 ArtimResult artim_reader_pull_group(const ArtimReader *reader, const char *group_id,
@@ -75,9 +78,10 @@ ArtimResult artim_reader_sql(const ArtimReader *reader, const char *query);
 /* The following symbols are exported by libraries built with writer. */
 ArtimResult artim_writer_open(const char *root, ArtimWriter **out_handle);
 ArtimResult artim_writer_close(ArtimWriter *writer);
-/* Returns a JSON BlobRef for inclusion in a model record. */
+/* Returns a JSON BlobRef for inclusion in an artifact record. */
 ArtimResult artim_writer_store_blob(const ArtimWriter *writer, const char *path);
-/* Stage a JSON ModelRecord or ModelGroup. Success returns the staging ID. */
+/* Stage a JSON ArtifactRecord or installation group. Success returns the staging ID. */
+ArtimResult artim_writer_stage_artifact(const ArtimWriter *writer, const char *record_json);
 ArtimResult artim_writer_stage_model(const ArtimWriter *writer, const char *record_json);
 ArtimResult artim_writer_stage_group(const ArtimWriter *writer, const char *group_id,
                                      const char *manifest_json);

@@ -35,6 +35,7 @@ pub struct GroupRuntime {
 #[serde(deny_unknown_fields)]
 pub struct GroupMember {
     pub name: String,
+    #[serde(alias = "artifact_id")]
     pub model_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,

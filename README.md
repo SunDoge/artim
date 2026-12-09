@@ -1,7 +1,8 @@
 # Artim
 
-Artim helps you publish versioned model artifacts, query their metadata, and
-download the exact files needed to run a model or a group of components.
+Artim publishes versioned artifacts such as models, datasets, and training
+checkpoints. It queries their metadata and downloads the files for an artifact
+or an installation group.
 It supports local storage, Hugging Face, ModelScope, and S3-compatible storage.
 
 ## Install
@@ -34,11 +35,11 @@ cargo install --locked --git https://github.com/SunDoge/artim --tag v0.1.0 artim
 ## Use
 
 Set `registry_url` to your Artim registry URL. Copy an object ID from the listing
-and set `model_id` to download that exact variant.
+and set `artifact_id` to download its files.
 
 ```bash
-artim models --from "$registry_url"
-artim pull --from "$registry_url" --id "$model_id"
+artim --registry "$registry_url" list
+artim --registry "$registry_url" pull --id "$artifact_id"
 ```
 
 For a multi-component model, use `artim groups` and `artim plan` to see what a
@@ -46,7 +47,7 @@ runnable installation requires.
 
 ## Documentation
 
-- [Publish models and installation groups](docs/publishing.md)
+- [Publish artifacts and installation groups](docs/publishing.md)
 - [CLI queries, downloads, and agent skill](docs/cli.md)
 - [Configure a storage backend](docs/backends.md)
 - [Use the Rust SDK or C ABI](docs/sdk.md)

@@ -6,6 +6,10 @@
 object storage, or a CDN. Network operations use `HEAD`, `GET`, and Range `GET`.
 The SDK writes to the local cache and the caller's download directory.
 
+Use `artifact_summaries()` to browse metadata and `get(id)` to read one complete
+artifact record. `download_artifact(id, destination)` installs its verified
+files. The model-specific helpers below filter to `kind = "model"`.
+
 ```rust
 use artim_reader::{ArtimReader, ModelVersionFilter};
 
@@ -100,13 +104,17 @@ rename into place only after verification.
 
 ## Rust Writer
 
-Rust publishers can use `artim_writer::RegistryWriter` to stage models and group
+Rust publishers can use `artim_writer::RegistryWriter` to stage artifacts and group
 manifests, store managed blobs, and publish a local snapshot. Use the Hugging Face
 or ModelScope adapter or `RegistryWriter::export_to` with an S3 store to distribute
 that snapshot.
 Applications that only query and download can depend on `artim-reader`.
 
 ## Native bindings
+
+For a generic artifact, use `artim_reader_artifacts` and
+`artim_reader_pull_artifact`. Writers stage an artifact record with
+`artim_writer_stage_artifact`.
 
 `artim-ffi` exposes a C ABI for embedding Artim in another language. Build the shared
 library and use the [C header](../crates/artim-ffi/include/artim.h). The default build has

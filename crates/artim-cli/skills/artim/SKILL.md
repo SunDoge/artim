@@ -13,7 +13,7 @@ registry, use `artim --registry PATH` with `status`, `models`, `inspect`, or
 ## Select a model version
 
 ```sh
-artim models --from "$registry" --name "$name" --json
+artim --registry "$registry" list --name "$name" --json
 ```
 
 Read `snapshot_id` and `models[].id` from the result. Each row's `model`
@@ -22,7 +22,7 @@ for exact labels and `--min-version` for a SemVer lower bound. If several
 variants match, use their metadata to select one that fits the task.
 
 ```sh
-artim pull --from "$registry" --id "$model_id" --snapshot "$snapshot_id" --output "$destination" --json
+artim --registry "$registry" pull --id "$model_id" --snapshot "$snapshot_id" --output "$destination" --json
 ```
 
 The result contains the installed `destination`, `snapshot_id`, and file count.
@@ -34,9 +34,9 @@ Use a group when multiple components must work together, such as an LLM and
 a vision projector.
 
 ```sh
-artim groups --from "$registry" --json
-artim plan --from "$registry" --group "$group_id" --snapshot "$snapshot_id" --json
-artim pull --from "$registry" --group "$group_id" --snapshot "$snapshot_id" --output "$destination" --json
+artim --registry "$registry" list --kind group --json
+artim --registry "$registry" plan --group "$group_id" --snapshot "$snapshot_id" --json
+artim --registry "$registry" pull --group "$group_id" --snapshot "$snapshot_id" --output "$destination" --json
 ```
 
 Read `snapshot_id` and `groups[].group_id` from the listing. The plan lists
@@ -45,7 +45,7 @@ the installation directory to load each component. Planning uses metadata only.
 
 ## Query custom metadata
 
-If the CLI has SQL enabled, use `artim sql --from "$registry" --snapshot "$snapshot_id" --json`
+If the CLI has SQL enabled, use `artim --registry "$registry" sql --snapshot "$snapshot_id" --json`
 with a read-only SELECT. Select `_artim_id` from `models` to get an ID for
 `pull --id`. For example, pass
-`SELECT _artim_id, format FROM models WHERE format = 'onnx'` as the statement.
+`SELECT _artim_id, format FROM artifacts WHERE format = 'onnx'` as the statement.

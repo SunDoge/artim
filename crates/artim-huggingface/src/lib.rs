@@ -1149,7 +1149,7 @@ fn build_imported_model(
     };
     Ok(ModelRecord {
         id: specification.object_id,
-        model,
+        artifact: model,
         schema: None,
         published_at: None,
     })
@@ -1406,7 +1406,7 @@ mod tests {
         )
         .unwrap();
 
-        let model = object.model;
+        let model = object.artifact;
         assert_eq!(model.name, "Anima-Turbo");
         assert_eq!(
             model.source.as_ref().unwrap().revision,
