@@ -95,7 +95,7 @@ pub(crate) async fn schema_for_catalogs(
 use ColumnType::{Array, Boolean, Integer, Number, Object, String as Text};
 
 // The baseline keeps built-in fields visible in empty or sparse catalogs.
-const MODEL_COLUMNS: &[(&str, ColumnType, bool)] = &[
+pub(crate) const MODEL_COLUMNS: &[(&str, ColumnType, bool)] = &[
     ("_artim_id", Text, false),
     ("kind", Text, false),
     ("_artim_release_seq", Integer, false),
@@ -115,7 +115,7 @@ const MODEL_COLUMNS: &[(&str, ColumnType, bool)] = &[
     ("licenses", Array, true),
 ];
 
-const FILE_COLUMNS: &[(&str, ColumnType, bool)] = &[
+pub(crate) const FILE_COLUMNS: &[(&str, ColumnType, bool)] = &[
     ("model_id", Text, false),
     ("digest", Text, false),
     ("size", Integer, false),
@@ -238,7 +238,7 @@ fn describe(
     Ok(Table { columns })
 }
 
-fn sql_column_name<'a>(table: &str, name: &'a str) -> &'a str {
+pub(crate) fn sql_column_name<'a>(table: &str, name: &'a str) -> &'a str {
     if table == "artifact_files" && name == "model_id" {
         "artifact_id"
     } else {

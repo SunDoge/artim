@@ -28,9 +28,54 @@ An incremental export checks that the destination HEAD identifies an ancestor.
 It copies and verifies the immutable files added after that snapshot, including
 any intermediate snapshots, before advancing the destination HEAD. Files in the
 published baseline are reused by digest under the immutable storage contract.
-Format 2 uses the `_artim_*` catalog fields. To move a format 1 registry or an
-earlier binary registry to format 2, build a new registry from its source
-manifests.
+
+## Segment layout
+
+Format 3 keeps the three snapshot fields `model_catalog`, `model_files_catalog`
+and `groups`. Each is an **ordered array** of references. Each reference has
+a tagged digest and byte size covering one plain JSONL file. Verify the exact
+stored bytes before parsing. Concatenate segments in array order. An empty
+array represents an empty table. A snapshot lists its entire
+active set, so reading the latest catalog never requires replaying its parents.
+
+The writer keeps each nonempty artifact or group catalog up to 16 KiB
+in a single immutable segment. A cold list then reads HEAD, one snapshot
+and one artifact segment. Changing a small listing writes a replacement
+segment and leaves earlier snapshots intact.
+
+For file references and larger listings the writer keeps matching prefix
+segments and writes only the changed suffix. Crossing 16 KiB on append
+preserves the earlier single segment. Removing an early record can rewrite
+most of the catalog. Normal segments
+target 4 MiB, never split a row, and have a writer limit of 32 MiB. On append,
+the writer merges the last 16 segments if their
+combined size is at most 4 MiB. Older snapshots keep their original
+references. These limits apply to metadata, independent of artifact file size.
+
+Readers also accept format 2, where a single reference denotes a plain
+`.jsonl` file. A new publication can extend that history. Upgrade readers
+before publishing format 3. Format 1 and earlier binary registries still
+require rebuilding from manifests.
+
+## Local databases
+
+The writer persists staged additions and removals in `staging/writer.sqlite`.
+It validates them against the current snapshot, prepares the immutable files,
+and records the intended snapshot ID before updating HEAD. A retry after
+a crash discards pending operations already published at that HEAD. Keep the
+staging directory until publication completes.
+
+SQL readers keep a disposable `catalog.sqlite` in the reader cache. Each
+verified segment is imported once per cache. Documents and the set of observed
+fields commit together. Connection-local views join only the active segments
+of the requested snapshot. The database can contain rows from older snapshots.
+Deleting the cache while readers are closed forces a fresh import.
+
+Both databases use SQLite `user_version` and transactional migrations bundled
+in the corresponding crate's `migrations/` directory. Remote metadata includes
+no executable migrations. Adding a custom JSON field requires no DDL.
+The publication manifest excludes the local databases and their journals.
+Readers without the SQL feature decode segments directly.
 
 ## Catalogs
 
@@ -58,7 +103,7 @@ Each row is one UTF-8 JSON value terminated by LF.
 Historical records without timestamps retain an unknown publication time.
 Subsequent snapshots preserve the original value for each existing record.
 
-SQL loads only the two artifact catalogs used by the statement. Planning loads
+SQL can load the artifact and file catalogs independently. Planning loads
 the selected snapshot's metadata and produces exact component paths, entrypoints,
 file sizes, and digests before any artifact downloads.
 

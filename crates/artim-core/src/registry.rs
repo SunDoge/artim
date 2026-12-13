@@ -7,7 +7,7 @@ use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::OnceCell;
 
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 #[doc(hidden)]
 pub const HEAD: &str = "HEAD";
 
@@ -26,6 +26,39 @@ impl FileRef {
     }
 }
 
+/// Format 2 stored a single plain JSONL file. Format 3 stores an ordered list of plain JSONL segments.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Catalog {
+    Plain(FileRef),
+    Segments(Vec<FileRef>),
+}
+
+pub const MAX_SEGMENT_BYTES: usize = 32 << 20;
+
+impl Catalog {
+    pub fn parts(&self) -> &[FileRef] {
+        match self {
+            Self::Plain(r) => std::slice::from_ref(r),
+            Self::Segments(parts) => parts,
+        }
+    }
+
+    pub async fn read_part(
+        &self,
+        store: &dyn ReadStore,
+        table: CatalogTable,
+        r: &FileRef,
+    ) -> Result<Vec<u8>> {
+        let key = catalog_key(table, r);
+        let bytes = load_verified(store, &key, r).await?;
+        if matches!(self, Self::Segments(_)) {
+            ensure!(bytes.ends_with(b"\n"), SegmentBoundarySnafu { key });
+        }
+        Ok(bytes)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub snapshot_id: String,
@@ -33,9 +66,9 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at: Option<jiff::Timestamp>,
     pub parent: Option<FileRef>,
-    pub model_catalog: FileRef,
-    pub model_files_catalog: FileRef,
-    pub groups: FileRef,
+    pub model_catalog: Catalog,
+    pub model_files_catalog: Catalog,
+    pub groups: Catalog,
     pub managed_blobs: Vec<FileRef>,
 }
 
@@ -53,7 +86,7 @@ impl Head {
         let head: Self = serde_json::from_slice(bytes).context(HeadFormatSnafu)?;
         ensure!(head.format != 1, OldCatalogFormatSnafu);
         ensure!(
-            head.format == FORMAT,
+            matches!(head.format, 2 | FORMAT),
             UnsupportedFormatSnafu {
                 format: head.format
             }
@@ -74,6 +107,8 @@ impl Head {
 
 #[derive(Debug, Snafu)]
 pub enum Error {
+    #[snafu(display("missing record boundary in {key}"))]
+    SegmentBoundary { key: String },
     #[snafu(display("storage operation failed: {source}"))]
     Store { source: crate::store::Error },
     #[snafu(display("invalid registry JSON in {key}: {source}"))]
@@ -189,7 +224,7 @@ impl CatalogTable {
     }
 
     #[doc(hidden)]
-    pub fn reference(self, snapshot: &Snapshot) -> &FileRef {
+    pub fn reference(self, snapshot: &Snapshot) -> &Catalog {
         match self {
             Self::Models => &snapshot.model_catalog,
             Self::ModelFiles => &snapshot.model_files_catalog,
@@ -310,8 +345,18 @@ impl<'a> CatalogReader<'a> {
     }
 
     pub async fn load(&self, table: CatalogTable) -> Result<Vec<u8>> {
-        let reference = table.reference(&self.snapshot);
-        load_verified(self.store, &catalog_key(table, reference), reference).await
+        let mut bytes = Vec::new();
+        for part in table.reference(&self.snapshot).parts() {
+            bytes.extend(self.load_part(table, part).await?);
+        }
+        Ok(bytes)
+    }
+
+    pub async fn load_part(&self, table: CatalogTable, part: &FileRef) -> Result<Vec<u8>> {
+        table
+            .reference(&self.snapshot)
+            .read_part(self.store, table, part)
+            .await
     }
 }
 

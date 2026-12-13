@@ -72,7 +72,7 @@ pub enum Error {
     #[snafu(display("registry query failed"))]
     Registry { source: artim_core::registry::Error },
     #[cfg(feature = "sql")]
-    #[snafu(display("model catalog SQL failed: {source}"))]
+    #[snafu(display("artifact catalog SQL failed: {source}"))]
     Sql { source: sql::Error },
     #[cfg(feature = "sql")]
     #[snafu(transparent)]
@@ -266,6 +266,8 @@ type FileUrl = Box<dyn Fn(&str) -> String + Send + Sync>;
 
 pub struct ArtimReader {
     reader: SnapshotReader,
+    #[cfg(feature = "sql")]
+    sql_cache: PathBuf,
     base_url: String,
     registry_client: Client,
     blob_client: Client,
@@ -364,7 +366,7 @@ impl ArtimReader {
     /// Execute one read-only SQL query against the pinned catalogs.
     #[cfg(feature = "sql")]
     pub async fn sql(&self, query: &str) -> Result<serde_json::Value> {
-        sql::execute(&self.reader.catalogs(), query).await
+        sql::execute(&self.reader.catalogs(), query, Some(self.sql_cache.clone())).await
     }
 
     /// Select exactly one model by its `_artim_id` in the pinned snapshot.
@@ -1091,7 +1093,11 @@ impl ReaderBuilder {
     #[cfg(feature = "sql")]
     pub async fn sql(self, query: &str) -> Result<serde_json::Value> {
         let store = self.http_store()?;
-        sql::execute_store(&store, self.snapshot_id.as_deref(), query).await
+        let catalogs =
+            artim_core::registry::CatalogReader::open(&store, self.snapshot_id.as_deref())
+                .await
+                .context(RegistrySnafu)?;
+        sql::execute(&catalogs, query, Some(store.cache.root().to_owned())).await
     }
 
     #[cfg(feature = "sql")]
@@ -1163,7 +1169,8 @@ impl ReaderBuilder {
         } else {
             &base_url
         };
-        let blob_cache = blob_cache::BlobCache::new(&self.cache_path(cache_key));
+        let cache = self.cache_path(cache_key);
+        let blob_cache = blob_cache::BlobCache::new(&cache);
         let reader = match self.snapshot_id {
             Some(id) => SnapshotReader::open_store_at(store, &id).await,
             None => SnapshotReader::open_store(store).await,
@@ -1171,6 +1178,8 @@ impl ReaderBuilder {
         .context(RegistrySnafu)?;
         Ok(ArtimReader {
             reader,
+            #[cfg(feature = "sql")]
+            sql_cache: cache,
             base_url,
             registry_client,
             blob_client,

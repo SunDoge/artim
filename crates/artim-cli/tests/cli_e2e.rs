@@ -196,12 +196,21 @@ fn sql_queries_the_pinned_catalog_and_rejects_writes() {
     };
     assert_eq!(
         query(&["sql", statement])["rows"],
-        serde_json::json!([["first", null], ["second", true]])
+        serde_json::json!([["first", null], ["second", 1]])
     );
     assert_eq!(
-        query(&["sql", statement, "--snapshot", first])["rows"],
-        serde_json::json!([["first", null]])
+        query(&[
+            "sql",
+            "SELECT _artim_id FROM models WHERE input_width >= 960",
+            "--snapshot",
+            first
+        ])["rows"],
+        serde_json::json!([["first"]])
     );
+    // Only fields present in the pinned snapshot are projected by SQLite.
+    let missing = artim(&registry, &["sql", statement, "--snapshot", first]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no such column: dynamic_batch"));
     for sql in [
         "DELETE FROM models",
         "SELECT * FROM models; DROP TABLE models",

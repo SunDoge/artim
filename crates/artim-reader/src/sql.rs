@@ -1,22 +1,21 @@
 //! Read-only SQL over the verified artifact and file catalogs.
 
+use super::sql_schema::{FILE_COLUMNS, MODEL_COLUMNS, sql_column_name};
 use artim_core::{
     ReadStore,
-    registry::{CatalogReader, CatalogTable},
+    registry::{CatalogReader, CatalogTable, catalog_key},
 };
-use gluesql_core::{
-    data::{Key, Schema, Value},
-    error::{Error as GlueError, Result as GlueResult},
-    plan::{SourcePlan, StatementPlan, StatementPlanKind},
-    planner::{VisitorMut, walk_source_mut},
-    prelude::{Glue, Payload, parse, translate},
-    store::{
-        AlterTable, CustomFunction, CustomFunctionMut, Index, IndexMut, Metadata, NativeQuery,
-        Planner, RowIter, ScanColumns, Store, StoreMut, Transaction,
-    },
+use rusqlite::{
+    Connection, OptionalExtension, TransactionBehavior,
+    config::DbConfig,
+    hooks::{AuthAction, AuthContext, Authorization},
+    params,
+    types::ValueRef,
 };
 use serde::Serialize;
+use serde_json::Value;
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
+use std::{collections::BTreeSet, path::PathBuf};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -28,8 +27,31 @@ pub enum Error {
     MissingSelectedModelId,
     #[snafu(display("artifact catalog is not UTF-8: {source}"))]
     Utf8 { source: std::str::Utf8Error },
+    #[snafu(display("expected one read-only SELECT statement: {source}"))]
+    Prepare { source: rusqlite::Error },
     #[snafu(display("artifact catalog SQL: {source}"))]
-    Engine { source: GlueError },
+    Engine { source: rusqlite::Error },
+    #[snafu(display("opening SQLite cache {}: {source}",path.display()))]
+    Open {
+        path: PathBuf,
+        source: rusqlite::Error,
+    },
+    #[snafu(display("creating SQL cache directory {}: {source}",path.display()))]
+    Directory {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[snafu(display("unsupported local SQLite cache version {version}"))]
+    Version { version: i64 },
+    #[snafu(display("invalid JSON in segment {segment}: {source}"))]
+    Document {
+        segment: String,
+        source: serde_json::Error,
+    },
+    #[snafu(display("SQLite cannot expose ambiguous or invalid column {name:?}"))]
+    Column { name: String },
+    #[snafu(display("SQL BLOB output is unsupported, use hex()"))]
+    Binary,
     #[snafu(display("artifact catalog SQL task failed: {source}"))]
     Join { source: tokio::task::JoinError },
     #[snafu(display("could not encode SQL result as JSON: {source}"))]
@@ -38,8 +60,7 @@ pub enum Error {
 
 #[derive(Serialize)]
 struct SelectResult {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    columns: Option<Vec<String>>,
+    columns: Vec<String>,
     rows: Vec<serde_json::Value>,
 }
 
@@ -76,217 +97,310 @@ pub async fn execute_store(
     let catalogs = CatalogReader::open(store, snapshot_id)
         .await
         .context(crate::RegistrySnafu)?;
-    execute(&catalogs, query).await
+    execute(&catalogs, query, None).await
+}
+
+struct Part {
+    table: CatalogTable,
+    reference: artim_core::registry::FileRef,
+    key: String,
+    data: Option<Vec<u8>>,
+}
+
+fn requested(query: &str, names: &[&str]) -> bool {
+    // A conservative prefetch hint only. SQLite parses and authorizes the SQL.
+    query
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|token| names.iter().any(|name| token.eq_ignore_ascii_case(name)))
 }
 
 pub(crate) async fn execute(
     catalogs: &CatalogReader<'_>,
     query: &str,
-) -> crate::Result<serde_json::Value> {
-    let (plan, tables) = prepare(query).context(crate::SqlSnafu)?;
-    let models = if tables.models {
-        Some(
+    cache: Option<PathBuf>,
+) -> crate::Result<Value> {
+    let models = requested(query, &["artifacts", "models"]);
+    let files = requested(query, &["artifact_files", "model_files"]);
+    let mut parts = Vec::new();
+    for (table, needed) in [
+        (CatalogTable::Models, models),
+        (CatalogTable::ModelFiles, files),
+    ] {
+        if !needed {
+            continue;
+        }
+        let catalog = table.reference(catalogs.snapshot());
+        for r in catalog.parts() {
+            parts.push(Part {
+                table,
+                reference: r.clone(),
+                key: format!("{}:{}", catalog_key(table, r), r.size),
+                data: None,
+            });
+        }
+    }
+    let (db, missing, mut parts) = blocking(move || {
+        let db = open(cache)?;
+        let mut missing = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            if db
+                .query_row("SELECT 1 FROM imported WHERE segment=?", [&p.key], |_| {
+                    Ok(())
+                })
+                .optional()
+                .context(EngineSnafu)?
+                .is_none()
+            {
+                missing.push(i);
+            }
+        }
+        Ok((db, missing, parts))
+    })
+    .await?;
+    // Never hold a SQLite writer lock while accessing remote storage.
+    for i in missing {
+        let part = &mut parts[i];
+        part.data = Some(
             catalogs
-                .load(CatalogTable::Models)
+                .load_part(part.table, &part.reference)
                 .await
                 .context(crate::RegistrySnafu)?,
-        )
-    } else {
-        None
-    };
-    let files = if tables.files {
-        Some(
-            catalogs
-                .load(CatalogTable::ModelFiles)
-                .await
-                .context(crate::RegistrySnafu)?,
-        )
-    } else {
-        None
-    };
-    tokio::task::spawn_blocking(move || select(plan, models.as_deref(), files.as_deref()))
+        );
+    }
+    let sql = query.to_owned();
+    blocking(move || select(db, parts, models, files, &sql)).await
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> crate::Result<T> {
+    tokio::task::spawn_blocking(work)
         .await
         .context(JoinSnafu)
         .context(crate::SqlSnafu)?
         .context(crate::SqlSnafu)
 }
 
-#[derive(Default)]
-struct Tables {
-    models: bool,
-    files: bool,
-}
-
-impl VisitorMut for Tables {
-    type Error = std::convert::Infallible;
-
-    fn visit_source(&mut self, source: &mut SourcePlan) -> Result<(), Self::Error> {
-        if let SourcePlan::Table(table) = source {
-            self.models |= matches!(table.name.as_str(), "artifacts" | "models");
-            self.files |= matches!(table.name.as_str(), "artifact_files" | "model_files");
+fn open(cache: Option<PathBuf>) -> Result<Connection, Error> {
+    let mut db = if let Some(path) = cache {
+        std::fs::create_dir_all(&path).context(DirectorySnafu { path: &path })?;
+        let path = path.join("catalog.sqlite");
+        Connection::open(&path).context(OpenSnafu { path })?
+    } else {
+        Connection::open_in_memory().context(EngineSnafu)?
+    };
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .context(EngineSnafu)?;
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
+        .context(EngineSnafu)?;
+    let version = |db: &Connection| {
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .context(EngineSnafu)
+    };
+    if version(&db)? == 0 {
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context(EngineSnafu)?;
+        if version(&tx)? == 0 {
+            tx.execute_batch(include_str!("../migrations/001-cache.sql"))
+                .context(EngineSnafu)?;
         }
-        walk_source_mut(self, source)
+        tx.commit().context(EngineSnafu)?;
     }
+    let version = version(&db)?;
+    ensure!(version == 1, VersionSnafu { version });
+    Ok(db)
 }
 
-fn prepare(query: &str) -> Result<(StatementPlan, Tables), Error> {
-    let [statement] = &parse(query).context(EngineSnafu)?[..] else {
-        return ReadOnlySnafu.fail();
+fn import(db: &mut Connection, parts: &[Part]) -> Result<(), Error> {
+    if !parts.iter().any(|p| p.data.is_some()) {
+        return Ok(());
+    }
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context(EngineSnafu)?;
+    for part in parts {
+        let Some(data) = &part.data else { continue };
+        if tx
+            .query_row(
+                "SELECT 1 FROM imported WHERE segment=?",
+                [&part.key],
+                |_| Ok(()),
+            )
+            .optional()
+            .context(EngineSnafu)?
+            .is_some()
+        {
+            continue;
+        }
+        let mut fields = BTreeSet::new();
+        let mut insert = tx
+            .prepare("INSERT INTO documents VALUES(?,?,?)")
+            .context(EngineSnafu)?;
+        for (i, line) in std::str::from_utf8(data)
+            .context(Utf8Snafu)?
+            .lines()
+            .enumerate()
+        {
+            if line.is_empty() {
+                continue;
+            }
+            let doc: serde_json::Map<String, Value> =
+                serde_json::from_str(line).context(DocumentSnafu { segment: &part.key })?;
+            fields.extend(doc.into_iter().map(|(key, _)| key));
+            insert
+                .execute(params![part.key, i as i64, line])
+                .context(EngineSnafu)?;
+        }
+        let fields = serde_json::to_string(&fields).context(EncodeResultSnafu)?;
+        tx.execute(
+            "INSERT INTO imported VALUES(?,?)",
+            params![part.key, fields],
+        )
+        .context(EngineSnafu)?;
+    }
+    tx.commit().context(EngineSnafu)
+}
+
+fn views(db: &Connection, parts: &[Part], artifacts: bool, pinned: &str) -> Result<(), Error> {
+    let (names, baseline, category) = if artifacts {
+        (["artifacts", "models"], MODEL_COLUMNS, 0)
+    } else {
+        (["artifact_files", "model_files"], FILE_COLUMNS, 1)
     };
-    let mut plan: StatementPlan = translate(statement).context(EngineSnafu)?.into();
-    let StatementPlanKind::Query(query) = &mut plan.kind else {
-        return ReadOnlySnafu.fail();
-    };
-    let mut tables = Tables::default();
-    tables
-        .visit_query(query)
-        .expect("table discovery is infallible");
-    Ok((plan, tables))
+    let mut fields = baseline
+        .iter()
+        .map(|(name, _, _)| name.to_string())
+        .collect::<BTreeSet<_>>();
+    fields.insert("kind".into());
+    for p in parts
+        .iter()
+        .filter(|p| matches!(p.table, CatalogTable::Models) == artifacts)
+    {
+        db.execute(
+            "INSERT INTO active(category,segment) VALUES(?,?)",
+            params![category, p.key],
+        )
+        .context(EngineSnafu)?;
+        let encoded: String = db
+            .query_row(
+                "SELECT fields FROM imported WHERE segment=?",
+                [&p.key],
+                |r| r.get(0),
+            )
+            .context(EngineSnafu)?;
+        fields.extend(
+            serde_json::from_str::<Vec<String>>(&encoded)
+                .context(DocumentSnafu { segment: &p.key })?,
+        );
+    }
+    for name in names {
+        let mut columns = Vec::new();
+        let mut used = BTreeSet::new();
+        for key in &fields {
+            let col = sql_column_name(name, key);
+            ensure!(
+                !col.contains('\0') && used.insert(col.to_ascii_lowercase()),
+                ColumnSnafu { name: col }
+            );
+            // Escape the JSON path, SQL literal and SQL identifier separately.
+            let path = serde_json::to_string(key)
+                .context(EncodeResultSnafu)?
+                .replace('\'', "''");
+            let expr = if key == "kind" {
+                "coalesce(json_extract(doc,'$.kind'),'model')".to_owned()
+            } else {
+                format!("json_extract(doc, '$.{path}')")
+            };
+            let alias = col.replace('"', "\"\"");
+            columns.push(format!("{expr} AS \"{alias}\""));
+        }
+        let filter = if name == names[1] {
+            "AND coalesce(json_extract(doc,'$.kind'),'model')='model'"
+        } else {
+            ""
+        };
+        db.execute_batch(&format!("CREATE TEMP VIEW {name} AS SELECT {} FROM temp.{pinned} WHERE category={category} {filter}",columns.join(","))).context(EngineSnafu)?;
+    }
+    Ok(())
+}
+
+fn authorize(ctx: AuthContext<'_>, pinned: &str) -> Authorization {
+    use AuthAction::*;
+    match ctx.action {
+        Select | Recursive => Authorization::Allow,
+        Read {
+            table_name: "artifacts" | "artifact_files" | "models" | "model_files",
+            ..
+        } => Authorization::Allow,
+        Read {
+            table_name: "active" | "documents",
+            ..
+        } if ctx.accessor == Some(pinned) => Authorization::Allow,
+        Read { table_name, .. } if table_name == pinned => Authorization::Allow,
+        Function { function_name } if !function_name.eq_ignore_ascii_case("load_extension") => {
+            Authorization::Allow
+        }
+        _ => Authorization::Deny,
+    }
 }
 
 fn select(
-    plan: StatementPlan,
-    models: Option<&[u8]>,
-    files: Option<&[u8]>,
-) -> Result<serde_json::Value, Error> {
-    let storage = Catalog {
-        models: models
-            .map(std::str::from_utf8)
-            .transpose()
-            .context(Utf8Snafu)?,
-        files: files
-            .map(std::str::from_utf8)
-            .transpose()
-            .context(Utf8Snafu)?,
-    };
-    let payload = Glue::new(storage).execute_stmt(plan).context(EngineSnafu)?;
-    let output = match payload {
-        Payload::Select { labels, rows } => SelectResult {
-            columns: Some(labels),
-            rows: json_rows(rows.into_iter().map(Value::List))?,
-        },
-        Payload::SelectMap(rows) => SelectResult {
-            columns: None,
-            rows: json_rows(rows.into_iter().map(Value::Map))?,
-        },
-        _ => return ReadOnlySnafu.fail(),
-    };
-    serde_json::to_value(output).context(EncodeResultSnafu)
-}
-
-fn json_rows(rows: impl Iterator<Item = Value>) -> Result<Vec<serde_json::Value>, Error> {
-    rows.map(|row| row.try_into().context(EngineSnafu))
-        .collect()
-}
-
-// GlueSQL parses only the requested in-memory catalogs using its native map values.
-struct Catalog<'a> {
-    models: Option<&'a str>,
-    files: Option<&'a str>,
-}
-
-impl<'a> Catalog<'a> {
-    fn data(&self, table: &str) -> Option<&'a str> {
-        match table {
-            "artifacts" | "models" => self.models,
-            "artifact_files" | "model_files" => self.files,
-            _ => None,
+    mut db: Connection,
+    parts: Vec<Part>,
+    models: bool,
+    files: bool,
+    query: &str,
+) -> Result<Value, Error> {
+    import(&mut db, &parts)?;
+    db.execute_batch("CREATE TEMP TABLE active(category INTEGER, segment TEXT UNIQUE)")
+        .context(EngineSnafu)?;
+    // SQLite reports the innermost view *or CTE* as the accessor. A
+    // caller can shadow a public name, so grant raw reads only to a fresh
+    // private view. All rows leaving it already belong to this snapshot.
+    let pinned: String = db
+        .query_row("SELECT 'pinned_' || hex(randomblob(16))", [], |r| r.get(0))
+        .context(EngineSnafu)?;
+    db.execute_batch(&format!(
+        "CREATE TEMP VIEW {pinned} AS
+        SELECT category, doc FROM temp.active CROSS JOIN main.documents USING(segment)"
+    ))
+    .context(EngineSnafu)?;
+    if models {
+        views(&db, &parts, true, &pinned)?;
+    }
+    if files {
+        views(&db, &parts, false, &pinned)?;
+    }
+    db.execute_batch("PRAGMA query_only=ON")
+        .context(EngineSnafu)?;
+    db.authorizer(Some(move |ctx: AuthContext<'_>| authorize(ctx, &pinned)))
+        .context(EngineSnafu)?;
+    use rusqlite::fallible_iterator::FallibleIterator;
+    let mut batch = rusqlite::Batch::new(&db, query);
+    let mut stmt = batch.next().context(PrepareSnafu)?.context(ReadOnlySnafu)?;
+    ensure!(
+        stmt.readonly()
+            && stmt.column_count() > 0
+            && stmt.is_explain() == 0
+            && matches!(batch.next(), Ok(None)),
+        ReadOnlySnafu
+    );
+    let columns: Vec<_> = stmt.column_names().map(str::to_owned).collect();
+    let mut cursor = stmt.query([]).context(EngineSnafu)?;
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next().context(EngineSnafu)? {
+        let mut values = Vec::new();
+        for i in 0..columns.len() {
+            values.push(match row.get_ref(i).context(EngineSnafu)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(n) => n.into(),
+                ValueRef::Real(n) => n.into(),
+                ValueRef::Text(bytes) => std::str::from_utf8(bytes).context(Utf8Snafu)?.into(),
+                ValueRef::Blob(_) => return BinarySnafu.fail(),
+            });
         }
+        rows.push(Value::Array(values));
     }
-}
-
-impl Store for Catalog<'_> {
-    fn fetch_schema(&self, table: &str) -> GlueResult<Option<Schema>> {
-        Ok(self.data(table).map(|_| Schema {
-            table_name: table.to_owned(),
-            column_defs: None,
-            indexes: Vec::new(),
-            engine: None,
-            foreign_keys: Vec::new(),
-            comment: None,
-        }))
-    }
-
-    fn fetch_all_schemas(&self) -> GlueResult<Vec<Schema>> {
-        Ok(self
-            .fetch_schema("models")?
-            .into_iter()
-            .chain(self.fetch_schema("model_files")?)
-            .chain(self.fetch_schema("artifacts")?)
-            .chain(self.fetch_schema("artifact_files")?)
-            .collect())
-    }
-
-    fn fetch_data(&self, table: &str, key: &Key) -> GlueResult<Option<Vec<Value>>> {
-        for row in self.scan_data(table, ScanColumns::All)? {
-            let (row_key, values) = row?;
-            if &row_key == key {
-                return Ok(Some(values));
-            }
-        }
-        Ok(None)
-    }
-
-    fn scan_data(&self, table: &str, _: ScanColumns<'_>) -> GlueResult<RowIter<'_>> {
-        let data = self
-            .data(table)
-            .ok_or_else(|| GlueError::StorageMsg(format!("unknown table {table:?}")))?;
-        let table = table.to_owned();
-        Ok(Box::new(data.lines().enumerate().filter_map(move |(line, row)| {
-            let mut value = match Value::parse_json_map(row) {
-                Ok(value) => value,
-                Err(source) => return Some(Err(GlueError::StorageMsg(format!(
-                    "{table} JSONL line {}: {source}", line + 1
-                )))),
-            };
-            if let Value::Map(fields) = &mut value {
-                if matches!(table.as_str(), "models" | "model_files")
-                    && fields.get("kind").is_some_and(|kind| {
-                        !matches!(kind, Value::Str(value) if value == artim_core::Artifact::MODEL_KIND)
-                    })
-                {
-                    return None;
-                }
-                match table.as_str() {
-                    "artifacts" | "models" => {
-                        fields.entry("_artim_published_at".into()).or_insert(Value::Null);
-                        fields.entry("kind".into()).or_insert_with(|| Value::Str(artim_core::Artifact::MODEL_KIND.into()));
-                    }
-                    "artifact_files" => {
-                        if let Some(id) = fields.remove("model_id") {
-                            fields.insert("artifact_id".into(), id);
-                        }
-                        fields.entry("kind".into()).or_insert_with(|| Value::Str(artim_core::Artifact::MODEL_KIND.into()));
-                    }
-                    _ => {}
-                }
-            }
-            Some(Ok((Key::U64(line as u64), vec![value])))
-        })))
-    }
-}
-
-impl Planner for Catalog<'_> {}
-impl Index for Catalog<'_> {}
-impl IndexMut for Catalog<'_> {}
-impl StoreMut for Catalog<'_> {}
-impl AlterTable for Catalog<'_> {}
-impl Transaction for Catalog<'_> {}
-impl Metadata for Catalog<'_> {}
-impl NativeQuery for Catalog<'_> {}
-impl CustomFunction for Catalog<'_> {}
-impl CustomFunctionMut for Catalog<'_> {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_rows_have_an_unknown_publication_time() {
-        let (plan, _) =
-            prepare("SELECT _artim_published_at FROM models WHERE _artim_published_at IS NULL")
-                .unwrap();
-        let rows = select(plan, Some(br#"{"_artim_id":"model:legacy"}"#), None).unwrap();
-        assert_eq!(rows["rows"], serde_json::json!([[null]]));
-    }
+    serde_json::to_value(SelectResult { columns, rows }).context(EncodeResultSnafu)
 }

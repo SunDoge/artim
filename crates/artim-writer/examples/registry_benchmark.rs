@@ -31,7 +31,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "published {count} models in {:?}; {} model catalog bytes",
         start.elapsed(),
-        snapshot.model_catalog.size
+        snapshot
+            .model_catalog
+            .parts()
+            .iter()
+            .map(|r| r.size)
+            .sum::<u64>()
     );
     let start = Instant::now();
     let reader = SnapshotReader::open_local(directory.path(), None).await?;

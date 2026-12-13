@@ -3,6 +3,12 @@
 Use a local registry to stage artifacts and groups. Publish the snapshot locally or through a
 [remote storage backend](backends.md).
 
+Writer operations persist in `staging/writer.sqlite` until local publication.
+The writer exports immutable plain JSONL segments, a snapshot and the
+referenced managed blobs. The Hugging Face publisher verifies the upload before
+advancing `HEAD`. Only the published files need to be distributed. See the
+[storage format](storage-format.md) for the segment and migration rules.
+
 ## Local files and JSON records
 
 An artifact owns a file manifest. Each entry stores a relative install path and an external

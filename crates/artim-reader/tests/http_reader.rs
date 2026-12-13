@@ -62,9 +62,9 @@ async fn sql_needs_only_head_snapshot_and_catalog_over_http() {
         .await
         .unwrap();
     let snapshot = registry.publish().await.unwrap();
-    let catalog_key = format!(
-        "catalogs/models/{}.jsonl",
-        snapshot.model_catalog.digest.path()
+    let catalog_key = artim_core::registry::catalog_key(
+        artim_core::registry::CatalogTable::Models,
+        &snapshot.model_catalog.parts()[0],
     );
     let (head, _, _) =
         artim_core::registry::read_head(&artim_core::LocalStore::new(&registry_root))
@@ -100,9 +100,9 @@ async fn sql_needs_only_head_snapshot_and_catalog_over_http() {
         .unwrap();
     assert_eq!(result["rows"], serde_json::json!([["1.0.0"]]));
 
-    let files_key = format!(
-        "catalogs/model-files/{}.jsonl",
-        snapshot.model_files_catalog.digest.path()
+    let files_key = artim_core::registry::catalog_key(
+        artim_core::registry::CatalogTable::ModelFiles,
+        &snapshot.model_files_catalog.parts()[0],
     );
     let files_path = static_root.join(&files_key);
     std::fs::create_dir_all(files_path.parent().unwrap()).unwrap();
@@ -217,9 +217,9 @@ async fn check_variant_downloads(name: &str, version: &str) {
         .unwrap();
     let snapshot = registry.publish().await.unwrap();
     assert_eq!(snapshot.managed_blobs.len(), 3);
-    let files_key = format!(
-        "catalogs/model-files/{}.jsonl",
-        snapshot.model_files_catalog.digest.path()
+    let files_key = artim_core::registry::catalog_key(
+        artim_core::registry::CatalogTable::ModelFiles,
+        &snapshot.model_files_catalog.parts()[0],
     );
     let files_catalog = registry_root.join(files_key);
     assert_eq!(

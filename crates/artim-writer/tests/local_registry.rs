@@ -27,7 +27,7 @@ async fn old_catalog_format_requires_a_new_registry_before_publishing() {
     let store = LocalStore::new(root.path());
     let mut head: serde_json::Value =
         serde_json::from_slice(&store.get("HEAD").await.unwrap()).unwrap();
-    assert_eq!(head["format"], 2);
+    assert_eq!(head["format"], 3);
     head["format"] = 1.into();
     let old = serde_json::to_vec(&head).unwrap();
     store.put_mutable("HEAD", &old).await.unwrap();
@@ -103,11 +103,20 @@ async fn publishing_from_legacy_catalog_preserves_unknown_times() {
     let store = LocalStore::new(root.path());
     let mut legacy = writer.publish().await.unwrap();
     let models = b"{\"_artim_id\":\"model:legacy\",\"_artim_release_seq\":1,\"_artim_size\":0}\n";
-    legacy.model_catalog = FileRef::new(models);
+    legacy.model_catalog = artim_core::registry::Catalog::Plain(FileRef::new(models));
     legacy.published_at = None;
+    let empty = FileRef::new(&[]);
+    legacy.model_files_catalog = artim_core::registry::Catalog::Plain(empty.clone());
+    legacy.groups = artim_core::registry::Catalog::Plain(empty.clone());
+    for table in [CatalogTable::ModelFiles, CatalogTable::Groups] {
+        store
+            .put_immutable(&catalog_key(table, &empty), &[])
+            .await
+            .unwrap();
+    }
     store
         .put_immutable(
-            &catalog_key(CatalogTable::Models, &legacy.model_catalog),
+            &catalog_key(CatalogTable::Models, &FileRef::new(models)),
             models,
         )
         .await
@@ -118,8 +127,12 @@ async fn publishing_from_legacy_catalog_preserves_unknown_times() {
         .put_immutable(&snapshot_key(&reference), &bytes)
         .await
         .unwrap();
-    let head = serde_json::to_vec(&Head::new(&legacy, reference)).unwrap();
-    store.put_mutable("HEAD", &head).await.unwrap();
+    let mut head = serde_json::to_value(Head::new(&legacy, reference)).unwrap();
+    head["format"] = 2.into();
+    store
+        .put_mutable("HEAD", &serde_json::to_vec(&head).unwrap())
+        .await
+        .unwrap();
 
     writer.stage_model(model("model:new")).await.unwrap();
     let published = writer.publish().await.unwrap();
@@ -176,9 +189,9 @@ async fn verifies_catalogs_and_historical_snapshot_bytes() {
     let (old_head, _, _) = read_head(&store).await.unwrap();
     registry.stage_model(model("model:two")).await.unwrap();
     let latest = registry.publish().await.unwrap();
-    let catalog = root.path().join(format!(
-        "catalogs/models/{}.jsonl",
-        latest.model_catalog.digest.path()
+    let catalog = root.path().join(catalog_key(
+        CatalogTable::Models,
+        latest.model_catalog.parts().last().unwrap(),
     ));
     std::fs::write(catalog, b"changed").unwrap();
     let reader = SnapshotReader::open_local(root.path(), None).await.unwrap();
@@ -293,9 +306,9 @@ async fn interrupted_export_keeps_previous_head_and_can_resume() {
     source.stage_model(model("model:two")).await.unwrap();
     let latest = source.publish().await.unwrap();
     for key in [
-        format!(
-            "catalogs/models/{}.jsonl",
-            latest.model_catalog.digest.path()
+        catalog_key(
+            CatalogTable::Models,
+            latest.model_catalog.parts().last().unwrap(),
         ),
         "HEAD".into(),
     ] {
@@ -326,6 +339,8 @@ async fn export_reuses_published_blobs_and_copies_intermediate_snapshots() {
         .unwrap();
     let blob_key = blob.uris[0].clone();
     let mut original = model("model:original");
+    // Exercise prefix reuse above the small-listing threshold.
+    original.artifact.description = "x".repeat(16 * 1024);
     original.artifact.files.push(ArtifactFile {
         path: "weights.bin".into(),
         blob,
@@ -349,14 +364,33 @@ async fn export_reuses_published_blobs_and_copies_intermediate_snapshots() {
         .await
         .unwrap();
     assert!(!keys.contains(&blob_key));
-    assert!(!keys.contains(&catalog_key(
-        CatalogTable::ModelFiles,
-        &first.model_files_catalog
-    )));
+    assert_eq!(latest.model_catalog.parts().len(), 3);
+    for r in latest.model_catalog.parts() {
+        let key = catalog_key(CatalogTable::Models, r);
+        assert!(key.ends_with(".jsonl"));
+        let bytes = std::fs::read(source_root.join(key)).unwrap();
+        assert_eq!(FileRef::new(&bytes), *r);
+        assert!(bytes.ends_with(b"\n"));
+        let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(row["_artim_id"].is_string());
+    }
+    assert!(
+        latest
+            .model_catalog
+            .parts()
+            .starts_with(first.model_catalog.parts())
+    );
+    for table in [CatalogTable::Models, CatalogTable::ModelFiles] {
+        let catalog = table.reference(&first);
+        for r in catalog.parts() {
+            assert!(!keys.contains(&catalog_key(table, r)));
+        }
+    }
     assert!(keys.contains(&catalog_key(
         CatalogTable::Models,
-        &intermediate.model_catalog
+        intermediate.model_catalog.parts().last().unwrap()
     )));
+    assert!(keys.iter().all(|key| !key.starts_with("staging/")));
 
     let target_with_blocked_blob = FailingTarget {
         key: blob_key,
@@ -895,4 +929,115 @@ async fn gc_preserves_staged_weights_and_rejects_an_unrepresentable_age() {
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn merging_small_segments_keeps_old_snapshots_readable() {
+    let root = tempfile::tempdir().unwrap();
+    let writer = RegistryWriter::init(root.path()).await.unwrap();
+    for i in 0..16 {
+        let mut row = model(&format!("a{i}"));
+        row.artifact.description = "x".repeat(16 * 1024);
+        writer.stage_artifact(row).await.unwrap();
+        writer.publish().await.unwrap();
+    }
+    let old = writer.publish().await.unwrap();
+    assert_eq!(old.model_catalog.parts().len(), 16);
+    writer.stage_artifact(model("last")).await.unwrap();
+    let current = writer.publish().await.unwrap();
+    assert_eq!(current.model_catalog.parts().len(), 1);
+    let pinned = SnapshotReader::open_local(root.path(), Some(&old.snapshot_id))
+        .await
+        .unwrap();
+    assert_eq!(pinned.artifacts().await.unwrap().len(), 16);
+    let fresh = SnapshotReader::open_local(root.path(), None).await.unwrap();
+    assert_eq!(fresh.artifacts().await.unwrap().len(), 17);
+}
+
+#[tokio::test]
+async fn sqlite_staging_recovers_across_head_and_rejects_future_migrations() {
+    let root = tempfile::tempdir().unwrap();
+    let writer = RegistryWriter::init(root.path()).await.unwrap();
+    let id = writer.stage_artifact(model("one")).await.unwrap();
+    let path = root.path().join("staging/writer.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    // Prepared locally, but HEAD never advanced.
+    db.execute("UPDATE pending SET publishing='interrupted'", [])
+        .unwrap();
+    let first = RegistryWriter::open_local(root.path())
+        .publish()
+        .await
+        .unwrap();
+    assert_eq!(first.sequence, 1);
+    let removal = writer.stage_remove_artifact("one".into()).await.unwrap();
+    assert_ne!(removal, id);
+    let bytes: Vec<u8> = db
+        .query_row("SELECT record FROM pending", [], |r| r.get(0))
+        .unwrap();
+    let second = writer.publish().await.unwrap();
+    // Restore exactly the durable state after HEAD but before cleanup.
+    db.execute(
+        "INSERT INTO pending VALUES (?,?,?)",
+        rusqlite::params![removal, bytes, second.snapshot_id],
+    )
+    .unwrap();
+    assert_eq!(writer.publish().await.unwrap(), second);
+    db.execute_batch("PRAGMA user_version=99").unwrap();
+    assert!(writer.stage_artifact(model("two")).await.is_err());
+    let reader = SnapshotReader::open_local(root.path(), None).await.unwrap();
+    assert_eq!(reader.snapshot(), &second);
+    assert!(reader.artifacts().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn small_listings_use_one_get_and_preserve_incremental_files_and_history() {
+    let root = tempfile::tempdir().unwrap();
+    let writer = RegistryWriter::init(root.path()).await.unwrap();
+    let blob = writer.store_blob(b"shared").await.unwrap();
+    let mut snapshots = Vec::new();
+    for i in 0..3 {
+        let mut row = model(&format!("model:{i}"));
+        row.artifact.files.push(ArtifactFile {
+            path: "tokenizer.json".into(),
+            blob: blob.clone(),
+            ..Default::default()
+        });
+        writer.stage_artifact(row).await.unwrap();
+        let snap = writer.publish().await.unwrap();
+        assert_eq!(snap.model_catalog.parts().len(), 1);
+        assert_eq!(snap.model_files_catalog.parts().len(), i + 1);
+        snapshots.push(snap);
+    }
+    let mut large = model("model:large");
+    large.artifact.description = "x".repeat(16 * 1024);
+    writer.stage_artifact(large).await.unwrap();
+    let expanded = writer.publish().await.unwrap();
+    assert_eq!(expanded.model_catalog.parts().len(), 2);
+    assert!(
+        expanded
+            .model_catalog
+            .parts()
+            .starts_with(snapshots[2].model_catalog.parts())
+    );
+    assert_eq!(
+        expanded.model_files_catalog,
+        snapshots[2].model_files_catalog
+    );
+    writer
+        .stage_remove_artifact("model:large".into())
+        .await
+        .unwrap();
+    let small = writer.publish().await.unwrap();
+    assert_eq!(small.model_catalog, snapshots[2].model_catalog);
+    for (i, snap) in snapshots.iter().enumerate() {
+        let pinned = SnapshotReader::open_local(root.path(), Some(&snap.snapshot_id))
+            .await
+            .unwrap();
+        assert_eq!(pinned.artifacts().await.unwrap().len(), i + 1);
+    }
 }

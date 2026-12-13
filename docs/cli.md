@@ -54,7 +54,7 @@ one row per artifact, with `kind` and project-defined fields. `artifact_files`
 contains one row per installed path, with `artifact_id`, `kind`, `path`,
 `digest`, `size`, `uri`, and an optional `role`. The older `models` and
 `model_files` tables select model records alone and use `model_id` on file rows.
-Artim downloads only the catalogs used by a query.
+Artim prefetches catalogs by table name and reuses imported segments.
 
 ```bash
 cargo build --release -p artim-cli
@@ -73,8 +73,19 @@ records by publication. `_artim_published_at` is UTC RFC 3339 text with nine
 fractional digits, or `NULL` for records published before timestamps were stored.
 `version` is text in SQL. For semantic version comparisons,
 use `artim list --min-version 1.10`. The CLI enables SQL by default. Build it with
-`--no-default-features` for a version without GlueSQL. The HTTP reader SDK defaults
+`--no-default-features` to disable SQL queries and the TUI. The HTTP reader SDK defaults
 to SQL off. Enable `artim-reader/sql` to use `ReaderBuilder::sql` in Rust.
+
+The SQL engine is SQLite. Submit one read-only query. SQL results have
+`columns` and `rows`, including for `SELECT *`. JSON booleans become 0 or 1,
+and nested arrays and objects are JSON text. Use `json_extract` or `->>` to
+query nested fields. A missing field is NULL if another row supplies that
+column. A custom column absent from the entire snapshot is unknown. Avoid
+field names that differ only in ASCII case.
+
+```bash
+artim sql "SELECT _artim_id, metrics ->> 'epoch' AS epoch FROM artifacts WHERE kind = 'checkpoint' ORDER BY epoch DESC LIMIT 1"
+```
 
 Export the tables and columns available in one snapshot as JSON.
 
