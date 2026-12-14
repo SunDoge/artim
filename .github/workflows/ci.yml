@@ -191,7 +191,7 @@ jobs:
           pattern: artim-cli-*
           merge-multiple: true
           path: dist/
-      - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         if: steps.current.outputs.create == 'true'
         with:
           command: release
@@ -248,7 +248,7 @@ jobs:
           if [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]; then
             echo "prepare=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         if: steps.current.outputs.prepare == 'true'
         with:
           command: release-pr
