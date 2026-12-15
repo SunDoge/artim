@@ -1,35 +1,21 @@
 //! Describe the columns available in a verified SQL catalog snapshot.
 
+pub use artim_core::segment::ColumnType;
+use artim_core::segment::{Fields, SegmentSchema};
 use artim_core::{
     ReadStore,
     registry::{CatalogReader, CatalogTable},
 };
 use serde::Serialize;
-use serde_json::{Map, Value};
 use snafu::{ResultExt, Snafu};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
-    #[snafu(display("invalid {table} catalog row {row}: {source}"))]
-    Row {
-        table: &'static str,
-        row: usize,
-        source: serde_json::Error,
-    },
+    #[snafu(transparent)]
+    Segment { source: artim_core::segment::Error },
     #[snafu(display("SQL schema task failed: {source}"))]
     Join { source: tokio::task::JoinError },
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColumnType {
-    Boolean,
-    Integer,
-    Number,
-    String,
-    Array,
-    Object,
 }
 
 #[derive(Debug, Serialize)]
@@ -65,37 +51,61 @@ pub(crate) async fn schema_for_catalogs(
     catalogs: &CatalogReader<'_>,
 ) -> crate::Result<DatabaseSchema> {
     let snapshot_id = catalogs.snapshot().snapshot_id.clone();
-    let (models, files) = tokio::try_join!(
-        catalogs.load(CatalogTable::Models),
-        catalogs.load(CatalogTable::ModelFiles),
-    )
-    .context(crate::RegistrySnafu)?;
-    Ok(tokio::task::spawn_blocking(move || -> Result<_, Error> {
-        Ok(DatabaseSchema {
-            version: 1,
-            snapshot_id,
-            tables: BTreeMap::from([
-                ("models", describe("models", &models, MODEL_COLUMNS)?),
-                ("artifacts", describe("artifacts", &models, MODEL_COLUMNS)?),
-                (
-                    "artifact_files",
-                    describe("artifact_files", &files, FILE_COLUMNS)?,
-                ),
-                (
-                    "model_files",
-                    describe("model_files", &files, FILE_COLUMNS)?,
-                ),
-            ]),
-        })
+    let ((artifacts, models), (files, model_files)) = tokio::try_join!(
+        summarize(catalogs, CatalogTable::Models),
+        summarize(catalogs, CatalogTable::ModelFiles)
+    )?;
+    Ok(DatabaseSchema {
+        version: 1,
+        snapshot_id,
+        tables: BTreeMap::from([
+            ("models", describe("models", models, MODEL_COLUMNS)),
+            ("artifacts", describe("artifacts", artifacts, MODEL_COLUMNS)),
+            (
+                "artifact_files",
+                describe("artifact_files", files, FILE_COLUMNS),
+            ),
+            (
+                "model_files",
+                describe("model_files", model_files, FILE_COLUMNS),
+            ),
+        ]),
     })
-    .await
-    .context(JoinSnafu)??)
 }
 
-use ColumnType::{Array, Boolean, Integer, Number, Object, String as Text};
+async fn summarize(
+    catalogs: &CatalogReader<'_>,
+    table: CatalogTable,
+) -> crate::Result<(Fields, Fields)> {
+    let snapshot = catalogs.snapshot();
+    let mut all = Fields::default();
+    let mut models = Fields::default();
+    for part in table.reference(snapshot).parts() {
+        let fallback;
+        let schema = if let Some(schema) = snapshot.schemas.get(&part.digest) {
+            schema
+        } else {
+            let bytes = catalogs
+                .load_part(table, part)
+                .await
+                .context(crate::RegistrySnafu)?;
+            let key = artim_core::registry::catalog_key(table, part);
+            fallback = tokio::task::spawn_blocking(move || SegmentSchema::infer(&key, &bytes))
+                .await
+                .context(JoinSnafu)?
+                .map_err(Error::from)?;
+            &fallback
+        };
+        all.merge(&schema.all);
+        models.merge(schema.model_fields());
+    }
+    Ok((all, models))
+}
+
+use ColumnType::{Array, Boolean, Integer, Object, String as Text};
 
 // The baseline keeps built-in fields visible in empty or sparse catalogs.
-const MODEL_COLUMNS: &[(&str, ColumnType, bool)] = &[
+pub(crate) const MODEL_COLUMNS: &[(&str, ColumnType, bool)] = &[
     ("_artim_id", Text, false),
     ("kind", Text, false),
     ("_artim_release_seq", Integer, false),
@@ -115,7 +125,7 @@ const MODEL_COLUMNS: &[(&str, ColumnType, bool)] = &[
     ("licenses", Array, true),
 ];
 
-const FILE_COLUMNS: &[(&str, ColumnType, bool)] = &[
+pub(crate) const FILE_COLUMNS: &[(&str, ColumnType, bool)] = &[
     ("model_id", Text, false),
     ("digest", Text, false),
     ("size", Integer, false),
@@ -129,116 +139,50 @@ const FILE_COLUMNS: &[(&str, ColumnType, bool)] = &[
     ("licenses", Array, true),
 ];
 
-#[derive(Default)]
-struct Observed {
-    types: BTreeSet<ColumnType>,
-    present: usize,
-    nullable: bool,
-    optional_if_empty: bool,
-}
-
-fn describe(
-    table: &'static str,
-    bytes: &[u8],
-    baseline: &[(&str, ColumnType, bool)],
-) -> Result<Table, Error> {
-    let mut columns = baseline
-        .iter()
-        .map(|(name, ty, optional)| {
-            (
-                sql_column_name(table, name).to_owned(),
-                Observed {
-                    types: BTreeSet::from([*ty]),
-                    optional_if_empty: *optional,
-                    ..Default::default()
-                },
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    if table == "artifact_files" {
-        columns.insert(
-            "kind".into(),
-            Observed {
-                types: BTreeSet::from([Text]),
-                ..Default::default()
-            },
-        );
-    }
-    let mut rows = 0;
-    for (line, row) in bytes
-        .split(|byte| *byte == b'\n')
-        .enumerate()
-        .filter(|(_, row)| !row.is_empty())
-    {
-        let mut fields: Map<String, Value> = serde_json::from_slice(row).context(RowSnafu {
-            table,
-            row: line + 1,
-        })?;
-        if matches!(table, "models" | "model_files")
-            && fields
-                .get("kind")
-                .is_some_and(|kind| kind.as_str() != Some(artim_core::Artifact::MODEL_KIND))
+fn describe(table: &str, mut fields: Fields, baseline: &[(&str, ColumnType, bool)]) -> Table {
+    for &(name, ty, optional) in baseline {
+        if (fields.rows == 0 && optional) || (fields.rows > 0 && !fields.columns.contains_key(name))
         {
-            continue;
+            fields.optional.insert(name.to_owned());
         }
-        rows += 1;
-        let is_artifact = matches!(table, "models" | "artifacts");
-        if is_artifact || table == "artifact_files" {
-            fields
-                .entry("kind")
-                .or_insert_with(|| Value::String(artim_core::Artifact::MODEL_KIND.into()));
-        }
-        let published_at_missing = is_artifact && !fields.contains_key("_artim_published_at");
-        for (name, value) in fields {
-            let column = columns
-                .entry(sql_column_name(table, &name).to_owned())
-                .or_default();
-            column.present += 1;
-            let ty = match value {
-                Value::Null => {
-                    column.nullable = true;
-                    continue;
-                }
-                Value::Bool(_) => Boolean,
-                Value::Number(n) if n.is_i64() || n.is_u64() => Integer,
-                Value::Number(_) => Number,
-                Value::String(_) => Text,
-                Value::Array(_) => Array,
-                Value::Object(_) => Object,
-            };
-            column.types.insert(ty);
-        }
-        if published_at_missing {
-            let published_at = columns
-                .get_mut("_artim_published_at")
-                .expect("models has a publication time column");
-            published_at.present += 1;
-            published_at.nullable = true;
-        }
+        fields
+            .columns
+            .entry(name.to_owned())
+            .or_default()
+            .insert(ty);
     }
-    let columns = columns
+    if table != "model_files" {
+        fields
+            .columns
+            .entry("kind".into())
+            .or_default()
+            .insert(Text);
+        fields.optional.remove("kind");
+    }
+    if matches!(table, "models" | "artifacts") {
+        fields.optional.remove("_artim_published_at");
+        fields.nullable.insert("_artim_published_at".into());
+    }
+    let columns = fields
+        .columns
         .into_iter()
-        .map(|(name, seen)| {
-            let optional = if rows == 0 {
-                seen.optional_if_empty
-            } else {
-                seen.present < rows
-            };
-            let nullable = seen.nullable || optional || name == "_artim_published_at";
+        .map(|(name, types)| {
+            let optional = fields.optional.contains(&name);
+            let nullable = optional || fields.nullable.contains(&name);
             (
-                name,
+                sql_column_name(table, &name).to_owned(),
                 Column {
-                    types: seen.types,
+                    types,
                     nullable,
                     optional,
                 },
             )
         })
         .collect();
-    Ok(Table { columns })
+    Table { columns }
 }
 
-fn sql_column_name<'a>(table: &str, name: &'a str) -> &'a str {
+pub(crate) fn sql_column_name<'a>(table: &str, name: &'a str) -> &'a str {
     if table == "artifact_files" && name == "model_id" {
         "artifact_id"
     } else {

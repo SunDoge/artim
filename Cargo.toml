@@ -5,6 +5,8 @@ members = [
     "crates/artim-cli",
     "crates/artim-huggingface",
     "crates/artim-reader",
+    "crates/artim-repository",
+    "crates/artim-sync",
     "crates/artim-modelscope",
     "crates/artim-writer",
 ]
@@ -22,7 +24,7 @@ base64 = "0.23.1"
 blake3 = "1.8.7"
 dotenvy = "0.15.7"
 futures-util = "0.3.31"
-gluesql-core = "=0.21.0"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 hf-hub = { version = "1.0.0", features = ["rustls-tls"] }
 hex = "0.4"
 jiff = { version = "1.0.3", default-features = false, features = ["std", "serde"] }
@@ -38,7 +40,6 @@ snafu = "0.9"
 tempfile = "3.15"
 tokio = { version = "1.43", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync"] }
 tokio-util = { version = "0.7", features = ["io"] }
-toml = "1.2"
 usage-config = { version = "=7.5.0", features = ["toml"] }
 usage-rs = { version = "7.3.0", features = ["completions", "config"] }
 uuid = { version = "1.12", features = ["v4"] }

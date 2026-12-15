@@ -2,6 +2,7 @@
 
 pub mod publication;
 pub mod registry;
+mod staging;
 
 pub use artim_core::Snapshot;
 pub use publication::{

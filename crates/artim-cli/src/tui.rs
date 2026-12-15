@@ -1,5 +1,4 @@
-use crate::RegistryReadOptions;
-use artim_core::ModelRecord;
+use artim_repository::FileRecord;
 use crossterm::event::{self, Event};
 use plico::{KeyEvent, KeyPhase, Modifiers, prelude::*};
 use plico_tui::{TerminalUi, Widgets, crossterm::key_event};
@@ -17,15 +16,9 @@ use std::{
 };
 use usage_rs::Args;
 
-/// Browse a registry snapshot in an interactive terminal
+/// Browse local file records and metadata in an interactive terminal
 #[derive(Debug, Args)]
-pub(super) struct Options {
-    #[usage(flatten)]
-    pub(super) source: RegistryReadOptions,
-    /// Limit the browser to one model name
-    #[usage(long)]
-    pub(super) name: Option<String>,
-}
+pub(super) struct Options;
 
 #[derive(Debug, Snafu)]
 pub(super) enum Error {
@@ -48,12 +41,12 @@ pub(super) fn ensure_terminal() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run(snapshot: String, models: Vec<ModelRecord>) -> Result<()> {
+pub(super) fn run(repository: String, files: Vec<FileRecord>) -> Result<()> {
     let mut catalog = Catalog {
-        snapshot,
-        table: TableState::default().with_selected((!models.is_empty()).then_some(0)),
+        repository,
+        table: TableState::default().with_selected((!files.is_empty()).then_some(0)),
         detail_scroll: (0, 0),
-        models,
+        files,
     };
     let result = ratatui::try_init()
         .context(TerminalSnafu {
@@ -107,8 +100,8 @@ fn browse(terminal: &mut DefaultTerminal, catalog: &mut Catalog) -> Result<()> {
 }
 
 struct Catalog {
-    snapshot: String,
-    models: Vec<ModelRecord>,
+    repository: String,
+    files: Vec<FileRecord>,
     table: TableState,
     detail_scroll: (u16, u16),
 }
@@ -117,13 +110,17 @@ struct Catalog {
 fn view<'frame>(cx: &mut UiContext, widgets: &mut Widgets<'frame>, catalog: &'frame mut Catalog) {
     column(cx).height_percent(100.).padding(1)
         + |cx| {
-            text(cx, format!("Artim · {} models", catalog.models.len())).weight(700);
-            text(cx, format!("Snapshot {}", plain_text(&catalog.snapshot))).color(Color::Muted);
+            text(cx, format!("Artim · {} files", catalog.files.len())).weight(700);
+            text(
+                cx,
+                format!("Repository {}", plain_text(&catalog.repository)),
+            )
+            .color(Color::Muted);
 
             let list = widgets.focusable(column(cx).grow(3.).min_height(1));
             let previous = catalog.table.selected();
             if let Some(mut index) = previous {
-                let end = catalog.models.len() - 1;
+                let end = catalog.files.len() - 1;
                 for key in list
                     .keys()
                     .iter()
@@ -145,23 +142,23 @@ fn view<'frame>(cx: &mut UiContext, widgets: &mut Widgets<'frame>, catalog: &'fr
                 catalog.detail_scroll = (0, 0);
             }
 
-            let model = catalog
+            let file = catalog
                 .table
                 .selected()
-                .and_then(|index| catalog.models.get(index));
-            if catalog.models.is_empty() {
-                let block = panel("Models", list.focused());
-                list.render(Paragraph::new("No models in this snapshot.").block(block));
+                .and_then(|index| catalog.files.get(index));
+            if catalog.files.is_empty() {
+                let block = panel("Files", list.focused());
+                list.render(Paragraph::new("No files in this repository.").block(block));
             } else {
-                let table = model_table(&catalog.models)
-                    .block(panel("Models", list.focused()))
+                let table = file_table(&catalog.files)
+                    .block(panel("Files", list.focused()))
                     .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
                     .highlight_symbol("> ");
                 list.render_stateful(table, &mut catalog.table);
             }
 
             let details = widgets.focusable(column(cx).grow(2.).min_height(1));
-            let lines = model.map_or_else(Vec::new, model_details);
+            let lines = file.map_or_else(Vec::new, file_details);
             let last_line = scroll_limit(lines.len());
             let last_column = scroll_limit(lines.iter().map(Line::width).max().unwrap_or(0));
             let (row, column) = &mut catalog.detail_scroll;
@@ -182,7 +179,7 @@ fn view<'frame>(cx: &mut UiContext, widgets: &mut Widgets<'frame>, catalog: &'fr
                     _ => {}
                 }
             }
-            let block = panel("Model details", details.focused());
+            let block = panel("File details", details.focused());
             details.render(
                 Paragraph::new(lines)
                     .block(block)
@@ -192,67 +189,28 @@ fn view<'frame>(cx: &mut UiContext, widgets: &mut Widgets<'frame>, catalog: &'fr
         };
 }
 
-fn model_table(records: &[ModelRecord]) -> Table<'_> {
-    let show_name = records
-        .iter()
-        .any(|record| !record.artifact.name.is_empty());
-    let show_version = records
-        .iter()
-        .any(|record| !record.artifact.version.is_empty());
-    let mut columns = Vec::new();
-    let mut widths = Vec::new();
-    if show_name {
-        columns.push("Model");
-        widths.push(Constraint::Fill(2));
-    }
-    if show_version {
-        columns.push("Version");
-        widths.push(Constraint::Fill(1));
-    }
-    let properties: Vec<_> = [("arch", "Arch"), ("model_size", "Model size")]
-        .into_iter()
-        .filter(|(key, _)| {
-            records
-                .iter()
-                .any(|record| !super::model_property(&record.artifact, key).is_empty())
-        })
-        .collect();
-    for &(_, label) in &properties {
-        columns.push(label);
-        widths.push(Constraint::Fill(1));
-    }
-    columns.extend(["Format", "Precision", "Input (px)", "Download"]);
-    widths.extend([Constraint::Fill(1); 4]);
-
-    let rows = records.iter().map(|record| {
-        let model = &record.artifact;
-        let mut cells = Vec::with_capacity(columns.len());
-        if show_name {
-            cells.push(property(&model.name));
-        }
-        if show_version {
-            cells.push(property(&model.version));
-        }
-        for &(key, _) in &properties {
-            cells.push(property(super::model_property(model, key)));
-        }
-        cells.push(property(super::model_property(model, "format")));
-        cells.push(property(&model.precision));
-        cells.push(if model.input_width > 0 && model.input_height > 0 {
-            Cow::Owned(format!("{}×{}", model.input_width, model.input_height))
-        } else {
-            Cow::Borrowed("-")
-        });
-        let size = model
-            .files
-            .iter()
-            .map(|file| u128::from(file.blob.size))
-            .sum::<u128>();
-        cells.push(Cow::Owned(format!("{:.2} MiB", size as f64 / 1_048_576.0)));
-        Row::new(cells)
+fn file_table(records: &[FileRecord]) -> Table<'_> {
+    let rows = records.iter().map(|r| {
+        Row::new([
+            plain_text(&r.id),
+            property(r.name.as_deref().unwrap_or_default()),
+            Cow::Owned(r.size.to_string()),
+            Cow::Owned(r.metadata.to_string()),
+        ])
     });
-    Table::new(rows, widths)
-        .header(Row::new(columns).style(Style::default().add_modifier(Modifier::BOLD)))
+    Table::new(
+        rows,
+        [
+            Constraint::Percentage(30),
+            Constraint::Percentage(20),
+            Constraint::Length(12),
+            Constraint::Min(10),
+        ],
+    )
+    .header(
+        Row::new(["ID", "Name", "Bytes", "Metadata"])
+            .style(Style::default().add_modifier(Modifier::BOLD)),
+    )
 }
 
 fn property(value: &str) -> Cow<'_, str> {
@@ -272,33 +230,25 @@ fn panel(title: &'static str, focused: bool) -> Block<'static> {
     }
 }
 
-fn model_details(record: &ModelRecord) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from(format!("ID: {}", plain_text(&record.id)))];
-    let model = &record.artifact;
-    for file in &model.files {
-        lines.push(Line::from(format!(
-            "{}  {} bytes",
-            plain_text(&file.path),
-            file.blob.size
-        )));
-    }
-    for (label, value) in [
-        ("Framework", model.framework.as_str()),
-        ("Description", model.description.as_str()),
-        ("Release notes", model.release_notes.as_str()),
-    ] {
-        if !value.is_empty() {
-            lines.push(Line::from(format!("{label}: {}", plain_text(value))));
-        }
-    }
-    for (key, value) in &model.metadata {
-        if key != "format" {
-            lines.push(Line::from(format!(
-                "{}: {}",
-                plain_text(key),
-                plain_text(&value.to_string())
-            )));
-        }
+fn file_details(record: &FileRecord) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(format!("ID  {}", record.id)),
+        Line::from(format!(
+            "Name  {}",
+            property(record.name.as_deref().unwrap_or_default())
+        )),
+        Line::from(format!("Bytes  {}", record.size)),
+        Line::from(format!("BLAKE3  {}", record.blake3)),
+        Line::from(format!("SHA-256  {}", record.sha256)),
+        Line::from(format!("Created  {}", record.created_at)),
+        Line::from(format!("Updated  {}", record.updated_at)),
+    ];
+    if let Some(fields) = record.metadata.as_object() {
+        lines.extend(
+            fields
+                .iter()
+                .map(|(key, value)| Line::from(format!("{}  {}", plain_text(key), value))),
+        );
     }
     lines
 }
@@ -323,40 +273,25 @@ fn plain_text(value: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use artim_core::{ArtifactFile, BlobRef, Model};
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
-    fn plico_keyboard_focus_updates_the_selected_model_details() {
-        let record = |id: &str, file: &str, size: &str| ModelRecord {
+    fn plico_keyboard_focus_updates_the_selected_file_details() {
+        let record = |id: &str, file: &str, size: &str| FileRecord {
             id: id.into(),
-            artifact: Model {
-                precision: "int8".into(),
-                input_width: 960,
-                input_height: 960,
-                metadata: serde_json::Map::from_iter([
-                    ("arch".into(), "yolox".into()),
-                    ("model_size".into(), size.into()),
-                    ("format".into(), "onnx".into()),
-                ]),
-                files: vec![ArtifactFile {
-                    path: file.into(),
-                    blob: BlobRef {
-                        size: 12,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-            schema: None,
-            published_at: None,
+            name: Some(file.into()),
+            size: 12,
+            metadata: serde_json::json!({"size":size}),
+            blake3: "a".repeat(64),
+            sha256: "b".repeat(64),
+            created_at: String::new(),
+            updated_at: String::new(),
         };
         let mut catalog = Catalog {
-            snapshot: "fixture".into(),
-            models: vec![
-                record("model:one", "one.bin", "nano"),
-                record("model:two", "two.bin", "tiny"),
+            repository: "fixture".into(),
+            files: vec![
+                record("file:one", "one.bin", "nano"),
+                record("file:two", "two.bin", "tiny"),
             ],
             table: TableState::default().with_selected(0),
             detail_scroll: (0, 0),
@@ -380,28 +315,22 @@ mod tests {
                     .collect::<String>()
             };
         let initial = draw(&mut terminal, &mut ui, &mut catalog);
-        let (table, details) = initial.split_once("Model details").unwrap();
+        let (table, details) = initial.split_once("File details").unwrap();
         assert!(details.contains("one.bin"));
-        for expected in [
-            "Arch",
-            "Model size",
-            "yolox",
-            "nano",
-            "tiny",
-            "Precision",
-            "int8",
-            "onnx",
-            "960×960",
-        ] {
+        for expected in ["Metadata", "Bytes", "nano", "tiny", "one.bin", "two.bin"] {
             assert!(table.contains(expected), "missing {expected}");
         }
-        assert!(!initial.contains("Version"));
-        assert!(!initial.contains("Variant"));
         for key in ["Tab", "ArrowDown"] {
             assert!(ui.dispatch_key(KeyEvent::logical(KeyPhase::Down, key, Modifiers::empty())));
             draw(&mut terminal, &mut ui, &mut catalog);
         }
         assert_eq!(catalog.table.selected(), Some(1));
-        assert!(draw(&mut terminal, &mut ui, &mut catalog).contains("two.bin"));
+        assert!(
+            draw(&mut terminal, &mut ui, &mut catalog)
+                .split_once("File details")
+                .unwrap()
+                .1
+                .contains("two.bin")
+        );
     }
 }

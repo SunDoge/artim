@@ -143,12 +143,12 @@ unexpected remote changes or charges.
 ## S3-compatible smoke test
 
 Configure the AWS environment for a disposable bucket. The test writes to a unique child
-prefix and verifies two snapshot views through separate CLI processes.
+prefix and verifies file and metadata changes through separate CLI processes.
 
 ```bash
 ARTIM_TEST_S3_TARGET=s3://test-bucket/artim \
 cargo test --locked -p artim-cli --features s3 --test cli_e2e \
-  publishes_and_queries_s3_snapshot_history -- --ignored
+  syncs_s3_file_log -- --ignored
 ```
 
 This workflow checks single-writer publication. Backblaze B2 conditional writes require a

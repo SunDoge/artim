@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "artim-sqlite-lab"
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+[dependencies]
+artim-core = { path = "../.baseline/crates/artim-core" }
+artim-reader = { path = "../.baseline/crates/artim-reader", features = ["sql"] }
+artim-writer = { path = "../.baseline/crates/artim-writer" }
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snafu = "0.9"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+zstd = "0.13"
