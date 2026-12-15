@@ -18,6 +18,7 @@ use std::{
 };
 use usage_rs::{Args, Cli, Config, Subcommands, ValueEnum, completion::Completion};
 
+mod local;
 #[cfg(feature = "tui")]
 mod tui;
 
@@ -33,6 +34,7 @@ struct App {
 
 #[derive(Debug, Subcommands)]
 enum Command {
+    Local(local::Options),
     Init(Init),
     Add(Add),
     StoreBlob(StoreBlob),
@@ -623,6 +625,8 @@ struct ManifestLicense {
 
 #[derive(Debug, Snafu)]
 enum Error {
+    #[snafu(transparent)]
+    Local { source: local::Error },
     #[snafu(display("invalid group manifest {}: {source}", path.display()))]
     ReadGroupManifest {
         path: PathBuf,
@@ -824,9 +828,14 @@ async fn run(app: App, settings: Settings) -> Result<(), Error> {
         println!("initialized {}", path.display());
         return Ok(());
     }
+    if let Command::Local(options) = app.command {
+        return Ok(local::run(options, &registry_root)?);
+    }
     let writer = RegistryWriter::open_local(&registry_root);
     match app.command {
-        Command::Init(_) | Command::Skills(_) | Command::Completion(_) => unreachable!(),
+        Command::Local(_) | Command::Init(_) | Command::Skills(_) | Command::Completion(_) => {
+            unreachable!()
+        }
         Command::Add(command) => {
             let bytes = tokio::fs::read(&command.file).await.context(ReadSnafu {
                 path: &command.file,

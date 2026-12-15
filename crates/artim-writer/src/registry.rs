@@ -123,11 +123,17 @@ impl RegistryWriter {
     /// Create the staging directory for a new or existing registry.
     pub async fn init(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref();
+        let writer = Self::open_local(root);
+        writer
+            .store
+            .check_registry_root()
+            .await
+            .context(StoreSnafu)?;
         let staging = root.join("staging");
         tokio::fs::create_dir_all(&staging)
             .await
             .context(IoSnafu { path: staging })?;
-        Ok(Self::open_local(root))
+        Ok(writer)
     }
 
     /// Open a registry directory without making any filesystem changes.

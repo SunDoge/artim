@@ -69,6 +69,7 @@ dependencies = [
  "artim-huggingface",
  "artim-modelscope",
  "artim-reader",
+ "artim-repository",
  "artim-writer",
  "crossterm",
  "dotenvy",
@@ -179,6 +180,22 @@ dependencies = [
  "snafu",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "artim-repository"
+version = "0.1.4"
+dependencies = [
+ "blake3",
+ "hex",
+ "jiff",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "snafu",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -2795,6 +2812,7 @@ dependencies = [
  "fallible-streaming-iterator",
  "hashlink",
  "libsqlite3-sys",
+ "serde_json",
  "smallvec",
  "sqlite-wasm-rs",
 ]

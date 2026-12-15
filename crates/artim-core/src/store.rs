@@ -53,6 +53,8 @@ async fn copy_hashed(
 
 #[derive(Debug, Snafu)]
 pub enum Error {
+    #[snafu(display("found local index at {}. Use artim local or choose a separate registry directory",path.display()))]
+    LocalIndex { path: PathBuf },
     #[snafu(display("I/O error while {operation} {}", path.display()))]
     Io {
         source: std::io::Error,
@@ -260,6 +262,19 @@ impl LocalStore {
         self.root.join(key)
     }
 
+    /// A snapshot sweep would treat offline files as unreferenced blobs.
+    pub async fn check_registry_root(&self) -> Result<(), Error> {
+        let path = self.path("index.sqlite");
+        ensure!(
+            !tokio::fs::try_exists(&path).await.context(IoSnafu {
+                operation: "checking for a local file index",
+                path: &path
+            })?,
+            LocalIndexSnafu { path }
+        );
+        Ok(())
+    }
+
     pub async fn import_blob(
         &self,
         reader: &mut ByteReader<'_>,
@@ -434,6 +449,7 @@ impl ReadStore for LocalStore {
 #[async_trait]
 impl ObjectStore for LocalStore {
     async fn lock_mutations(&self) -> Result<MutationLock, Error> {
+        self.check_registry_root().await?;
         lock_exclusive(self.root.join("staging").join(".publish.lock"))
             .await
             .map(MutationLock::Local)

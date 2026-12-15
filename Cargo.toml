@@ -5,6 +5,7 @@ members = [
     "crates/artim-cli",
     "crates/artim-huggingface",
     "crates/artim-reader",
+    "crates/artim-repository",
     "crates/artim-modelscope",
     "crates/artim-writer",
 ]

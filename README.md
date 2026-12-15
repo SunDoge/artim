@@ -47,6 +47,7 @@ runnable installation requires.
 
 ## Documentation
 
+- [Manage local files with SQLite and BLAKE3](docs/local.md)
 - [Publish artifacts and installation groups](docs/publishing.md)
 - [CLI queries, downloads, and agent skill](docs/cli.md)
 - [Configure a storage backend](docs/backends.md)

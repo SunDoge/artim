@@ -864,3 +864,82 @@ fn publishes_lists_and_installs_non_model_artifacts() {
         1
     );
 }
+
+#[test]
+fn local_files_survive_processes_without_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("offline");
+    let input = tmp.path().join("input");
+    let output = tmp.path().join("output");
+    std::fs::write(&input, b"first").unwrap();
+    let src = input.to_str().unwrap();
+    success(&root, &["local", "init"]);
+    for command in ["init", "publish", "gc"] {
+        let denied = artim(&root, &[command]);
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("artim local"));
+    }
+    let id = success(
+        &root,
+        &[
+            "local",
+            "add",
+            src,
+            "--metadata",
+            r#"{"kind":"model","width":960}"#,
+        ],
+    );
+    let id = id.trim();
+    let json = |args: &[&str]| -> serde_json::Value {
+        serde_json::from_str(&success(&root, args)).unwrap()
+    };
+    let first = json(&["local", "inspect", id, "--json"]);
+    assert_eq!(first["name"], serde_json::Value::Null);
+    assert_eq!(first["size"], 5);
+    assert_eq!(first["blake3"], artim_core::blake3(b"first").to_string());
+    assert_eq!(first["sha256"], artim_core::sha256(b"first").to_string());
+    assert!(
+        !artim(&root, &["local", "update", id, "--metadata", "[]"])
+            .status
+            .success()
+    );
+    std::fs::write(&input, b"second").unwrap();
+    let updated = json(&[
+        "local",
+        "update",
+        id,
+        "--file",
+        src,
+        "--name",
+        "model.onnx",
+        "--metadata",
+        r#"{"width":640}"#,
+        "--json",
+    ]);
+    assert_eq!(updated["id"], id);
+    assert_eq!(
+        updated["metadata"],
+        serde_json::json!({"kind":"model","width":640})
+    );
+    assert_eq!(updated["name"], "model.onnx");
+    assert_eq!(updated["sha256"], artim_core::sha256(b"second").to_string());
+    assert_eq!(json(&["local", "list", "--json"])[0], updated);
+    assert_eq!(json(&["local", "verify", id, "--json"]), updated);
+    assert_eq!(
+        json(&[
+            "local",
+            "sql",
+            "SELECT id FROM file_index WHERE metadata ->> 'width' = 640",
+            "--json"
+        ])["rows"],
+        serde_json::json!([[id]])
+    );
+    success(&root, &["local", "get", id, output.to_str().unwrap()]);
+    assert_eq!(std::fs::read(output).unwrap(), b"second");
+    success(&root, &["local", "remove", id]);
+    assert_eq!(json(&["local", "list", "--json"]), serde_json::json!([]));
+    assert_eq!(json(&["local", "gc", "--dry-run", "--json"])["blobs"], 2);
+    assert_eq!(json(&["local", "gc", "--json"])["bytes"], 11);
+    assert!(!root.join("HEAD").exists());
+    assert!(!root.join("staging").exists());
+}
