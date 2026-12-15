@@ -161,6 +161,8 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
+      - name: Resolve shared tags for new workspace members
+        run: python3 .github/scripts/release-config.py "$RUNNER_TEMP/release-plz.toml"
       - name: Check the tested commit and release
         id: current
         env:
@@ -197,6 +199,7 @@ jobs:
         if: steps.current.outputs.create == 'true'
         with:
           command: release
+          config: ${{ runner.temp }}/release-plz.toml
         env:
           GITHUB_TOKEN: ${{ github.token }}
       - name: Attach archives and publish the release
@@ -244,6 +247,8 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
+      - name: Resolve shared tags for new workspace members
+        run: python3 .github/scripts/release-config.py "$RUNNER_TEMP/release-plz.toml"
       - name: Check the tested commit is current
         id: current
         run: |
@@ -254,5 +259,6 @@ jobs:
         if: steps.current.outputs.prepare == 'true'
         with:
           command: release-pr
+          config: ${{ runner.temp }}/release-plz.toml
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || github.token }}
