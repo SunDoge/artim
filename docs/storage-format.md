@@ -1,5 +1,8 @@
 # Registry storage format
 
+For `local push` and `local pull`, see the [format 4 file log](sync.md#file-log-format-4).
+This page describes the separate catalog format used by the Rust and C SDKs.
+
 The registry stores artifact metadata and file references as JSON and JSONL.
 `HEAD` is the only mutable published key. `staging/` is private to the writer.
 
@@ -56,6 +59,23 @@ Readers also accept format 2, where a single reference denotes a plain
 `.jsonl` file. A new publication can extend that history. Upgrade readers
 before publishing format 3. Format 1 and earlier binary registries still
 require rebuilding from manifests.
+
+## Inferred fields
+
+The optional snapshot map `schemas` uses tagged segment digests as keys.
+Each entry records `rows` and a `columns` map from top-level field names to
+sets of observed non-null JSON types. A null-only field has an empty type
+set. The `optional` list identifies keys absent from some rows. The
+`nullable` list records explicit JSON nulls. Nested objects and arrays remain
+JSON. A segment containing non-model rows also carries a `models` summary
+restricted to model rows. Missing `kind` implies a model.
+
+The writer reuses summaries for unchanged segments. Readers merge the
+active summaries, union types, and mark fields missing from any nonempty
+segment as optional. SQL views project absent fields as NULL. The exported
+SQL schema includes built-in columns and marks optional fields nullable.
+A reader can infer missing summaries from verified JSONL. Summaries
+describe the data and impose no constraints on future publications.
 
 ## Local databases
 

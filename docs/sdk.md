@@ -1,5 +1,8 @@
 # SDKs and native bindings
 
+The catalog APIs below use the older artifact format. For the file CLI, use
+[artim-repository](local.md) and [artim-sync](sync.md).
+
 ## Rust Reader
 
 `artim-reader` is the read-only SDK for a registry exposed by a static HTTP server,

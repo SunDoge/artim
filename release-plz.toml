@@ -23,5 +23,6 @@ changelog_include = [
     "artim-modelscope",
     "artim-reader",
     "artim-repository",
+    "artim-sync",
     "artim-writer",
 ]

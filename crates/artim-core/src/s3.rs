@@ -1,4 +1,6 @@
+mod resume;
 use crate::{
+    LocalStore,
     digest::Hasher,
     registry::FileRef,
     store::{
@@ -35,17 +37,22 @@ pub enum Error {
     },
 }
 
+trait Backend: object_store::ObjectStore + object_store::multipart::MultipartStore {}
+impl<T: object_store::ObjectStore + object_store::multipart::MultipartStore> Backend for T {}
+
 #[derive(Debug)]
 pub struct S3Store {
-    store: Arc<dyn object_store::ObjectStore>,
+    state: Option<LocalStore>,
+    store: Arc<dyn Backend>,
     prefix: Path,
 }
 
 impl S3Store {
     #[cfg(test)]
-    fn from_object_store(store: Arc<dyn object_store::ObjectStore>, prefix: &str) -> Self {
+    fn from_object_store(store: Arc<dyn Backend>, prefix: &str) -> Self {
         Self {
             store,
+            state: None,
             prefix: Path::parse(prefix).expect("valid test prefix"),
         }
     }
@@ -65,6 +72,7 @@ impl S3Store {
             InvalidTargetSnafu
         );
         Ok(Self {
+            state: None,
             prefix: Path::parse(prefix).context(InvalidPrefixSnafu { prefix })?,
             store: Arc::new(
                 AmazonS3Builder::from_env()
@@ -73,6 +81,12 @@ impl S3Store {
                     .context(BuildSnafu { bucket })?,
             ),
         })
+    }
+
+    /// Use a private, persistent directory unique to this bucket, endpoint and prefix.
+    pub fn with_upload_state(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.state = Some(LocalStore::new(root.into()));
+        self
     }
 
     fn path(&self, key: &str) -> Result<Path, StoreError> {
@@ -84,10 +98,31 @@ impl S3Store {
         let path = self.path(key)?;
         let attributes = attributes(key, immutable);
         if bytes.len() <= PART_SIZE {
-            self.store
-                .put_opts(&path, PutPayload::from(bytes.to_vec()), attributes.into())
+            let options = PutOptions {
+                attributes,
+                mode: if immutable {
+                    PutMode::Create
+                } else {
+                    PutMode::Overwrite
+                },
+                ..Default::default()
+            };
+            match self
+                .store
+                .put_opts(&path, PutPayload::from(bytes.to_vec()), options)
                 .await
-                .map_err(|source| remote(key, "PUT S3 object", source))?;
+            {
+                Ok(_) => (),
+                Err(
+                    object_store::Error::AlreadyExists { .. }
+                    | object_store::Error::Precondition { .. },
+                ) if immutable => {
+                    if self.get(key).await? != bytes {
+                        return Err(StoreError::ImmutableConflict { path: key.into() });
+                    }
+                }
+                Err(source) => return Err(remote(key, "PUT S3 object", source)),
+            }
         } else {
             let upload = self
                 .store
@@ -174,9 +209,13 @@ impl ReadStore for S3Store {
 
 #[async_trait]
 impl ObjectStore for S3Store {
+    fn mutation_journal(&self) -> Option<&LocalStore> {
+        self.state.as_ref()
+    }
     async fn put_immutable(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        // The registry serializes publication through an external single writer.
-        if self.exists(key).await? {
+        // Small catalogs use a conditional PUT directly. Large multipart
+        // writes are serialized by the registry mutation lock.
+        if bytes.len() > PART_SIZE && self.exists(key).await? {
             if self.get(key).await? != bytes {
                 return Err(StoreError::ImmutableConflict { path: key.into() });
             }
@@ -199,6 +238,11 @@ impl ObjectStore for S3Store {
             if &reference != expected {
                 return Err(StoreError::ImmutableConflict { path: key.into() });
             }
+            if let Some(state) = &self.state {
+                state
+                    .delete(&format!("parts/{}.json", expected.digest))
+                    .await?;
+            }
             return Ok(());
         }
 
@@ -217,6 +261,11 @@ impl ObjectStore for S3Store {
 
         // S3 allows at most 10,000 parts per object.
         let part_size = (PART_SIZE as u64).max(expected.size.div_ceil(10_000)) as usize;
+        if let Some(state) = &self.state {
+            return self
+                .resume_upload(state, key, reader, expected, part_size)
+                .await;
+        }
         let upload = self
             .store
             .put_multipart_opts(
@@ -520,5 +569,74 @@ mod tests {
             Err(StoreError::MutationBusy { .. })
         ));
         collector.unlock_mutations(collection).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recover_only_a_locally_journaled_lock() {
+        let backend = Arc::new(InMemory::new());
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            S3Store::from_object_store(backend.clone(), "registry")
+                .with_upload_state(dir.path().join(name))
+        };
+        let first = open("a");
+        drop(first.lock_mutations().await.unwrap());
+        drop(first);
+        let foreign = open("b");
+        foreign
+            .mutation_journal()
+            .unwrap()
+            .put_mutable("owner", uuid::Uuid::new_v4().to_string().as_bytes())
+            .await
+            .unwrap();
+        assert!(matches!(
+            foreign.lock_mutations().await,
+            Err(StoreError::MutationBusy { .. })
+        ));
+        let retry = open("a");
+        let lock = retry.lock_mutations().await.unwrap();
+        retry.unlock_mutations(lock).await.unwrap();
+        assert!(!dir.path().join("a/owner").exists());
+        let lock = foreign.lock_mutations().await.unwrap();
+        foreign.unlock_mutations(lock).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn conditional_creation_keeps_existing_catalog_bytes() {
+        let store = S3Store::from_object_store(Arc::new(InMemory::new()), "registry");
+        let key = "catalog/example.jsonl";
+        store.put_immutable(key, b"original").await.unwrap();
+        store.put_immutable(key, b"original").await.unwrap();
+        assert!(matches!(
+            store.put_immutable(key, b"changed").await,
+            Err(StoreError::ImmutableConflict { .. })
+        ));
+        assert_eq!(store.get(key).await.unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn multipart_resume_rejects_changed_input_before_complete() {
+        let state = tempfile::tempdir().unwrap();
+        let store = S3Store::from_object_store(Arc::new(InMemory::new()), "registry")
+            .with_upload_state(state.path());
+        let journal = store.mutation_journal().unwrap();
+        let expected = FileRef::new(b"abcdef");
+        let key = "blobs/fixture";
+        assert!(
+            store
+                .resume_upload(journal, key, &mut &b"abcd"[..], &expected, 2)
+                .await
+                .is_err()
+        );
+        let name = format!("parts/{}.json", expected.digest);
+        assert!(journal.exists(&name).await.unwrap());
+        assert!(matches!(
+            store
+                .resume_upload(journal, key, &mut &b"abXdef"[..], &expected, 2)
+                .await,
+            Err(StoreError::Integrity { .. })
+        ));
+        assert!(!store.exists(key).await.unwrap());
+        assert!(!journal.exists(&name).await.unwrap());
     }
 }

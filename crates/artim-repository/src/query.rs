@@ -8,6 +8,7 @@ use rusqlite::{
 use serde::Serialize;
 use serde_json::Value;
 use snafu::{OptionExt, ResultExt, ensure};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Serialize)]
 pub struct QueryResult {
@@ -59,5 +60,55 @@ impl Repository {
             rows.push(values);
         }
         Ok(QueryResult { columns, rows })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DatabaseSchema {
+    pub version: i64,
+    pub tables: BTreeMap<String, TableSchema>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TableSchema {
+    pub kind: String,
+    pub columns: BTreeMap<String, Column>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Column {
+    pub declared_type: String,
+    pub primary_key: bool,
+    pub not_null: bool,
+}
+
+impl Repository {
+    /// Describe local SQLite tables and views without sampling file metadata.
+    pub fn schema(&self) -> Result<DatabaseSchema> {
+        let version = self
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let mut statement = self.db.prepare(
+            "SELECT s.name, s.type, c.name, c.type, c.pk, c.[notnull]
+             FROM sqlite_schema AS s JOIN pragma_table_info(s.name) AS c
+             WHERE s.type IN ('table','view') AND s.name NOT GLOB 'sqlite_*'",
+        )?;
+        let mut tables = BTreeMap::new();
+        let mut cursor = statement.query([])?;
+        while let Some(row) = cursor.next()? {
+            let table = tables.entry(row.get(0)?).or_insert(TableSchema {
+                kind: row.get(1)?,
+                columns: BTreeMap::new(),
+            });
+            table.columns.insert(
+                row.get(2)?,
+                Column {
+                    declared_type: row.get(3)?,
+                    primary_key: row.get(4)?,
+                    not_null: row.get(5)?,
+                },
+            );
+        }
+        Ok(DatabaseSchema { version, tables })
     }
 }

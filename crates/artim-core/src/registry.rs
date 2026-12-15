@@ -70,6 +70,8 @@ pub struct Snapshot {
     pub model_files_catalog: Catalog,
     pub groups: Catalog,
     pub managed_blobs: Vec<FileRef>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub schemas: std::collections::BTreeMap<Digest, crate::segment::SegmentSchema>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -81,6 +83,35 @@ pub struct Head {
 }
 
 impl Head {
+    /// File-log HEADs are intentionally rejected by the model catalog reader.
+    pub fn file_log(sequence: u64, snapshot: FileRef) -> Self {
+        Self {
+            format: 4,
+            snapshot_id: snapshot.digest.to_string(),
+            sequence,
+            snapshot,
+        }
+    }
+
+    pub fn decode_log(bytes: &[u8]) -> Result<Self> {
+        let head: Self = serde_json::from_slice(bytes).context(HeadFormatSnafu)?;
+        ensure!(
+            head.format == 4,
+            UnsupportedFormatSnafu {
+                format: head.format
+            }
+        );
+        ensure!(
+            head.sequence > 0
+                && head.snapshot.digest.algorithm() == Algorithm::Blake3
+                && head.snapshot_id == head.snapshot.digest.to_string(),
+            HistorySnafu {
+                id: &head.snapshot_id
+            }
+        );
+        Ok(head)
+    }
+
     #[doc(hidden)]
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let head: Self = serde_json::from_slice(bytes).context(HeadFormatSnafu)?;

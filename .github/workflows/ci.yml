@@ -34,6 +34,8 @@ jobs:
         run: cargo build --locked --release --workspace --all-features
       - name: Smoke test the shared library
         run: python3 crates/artim-ffi/tests/smoke.py target/release/libartim_ffi.so
+      - name: Exercise incremental HF, ModelScope and S3 sync on loopback
+        run: python3 crates/artim-sync/tests/backends.py target/release/artim
 
   prepare:
     name: Select the CLI version

@@ -31,12 +31,18 @@ def smoke_test(binary, version):
         if "name: artim" not in run("skills").splitlines():
             raise ValueError("the built-in agent skill is missing")
 
-        registry = ["--registry", "registry"]
+        registry = ["--registry", "registry", "local"]
         run(*registry, "init")
-        run(*registry, "publish")
-        snapshot = json.loads(run(*registry, "status", "--json"))
-        if snapshot["sequence"] != 1 or not snapshot["snapshot_id"]:
-            raise ValueError("the CLI did not publish the initial snapshot")
+        (workdir / "example").write_bytes(b"artim")
+        file_id = run(*registry, "add", "example").strip()
+        remote = "file://" + str(workdir / "remote")
+        snapshot = json.loads(run(*registry, "push", remote, "--json"))
+        if snapshot["sequence"] != 1 or snapshot["changed_blobs"] != 1:
+            raise ValueError("the CLI did not publish the initial file snapshot")
+        run("--registry", "copy", "local", "pull", remote)
+        run("--registry", "copy", "local", "get", file_id, "output")
+        if (workdir / "output").read_bytes() != b"artim":
+            raise ValueError("the CLI did not restore the published file")
 
 
 def archive_cli(binary, version, target, destination):

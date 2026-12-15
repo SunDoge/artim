@@ -105,6 +105,7 @@ struct Part {
     reference: artim_core::registry::FileRef,
     key: String,
     data: Option<Vec<u8>>,
+    schema: Option<artim_core::segment::SegmentSchema>,
 }
 
 fn requested(query: &str, names: &[&str]) -> bool {
@@ -136,6 +137,7 @@ pub(crate) async fn execute(
                 reference: r.clone(),
                 key: format!("{}:{}", catalog_key(table, r), r.size),
                 data: None,
+                schema: catalogs.snapshot().schemas.get(&r.digest).cloned(),
             });
         }
     }
@@ -273,6 +275,7 @@ fn views(db: &Connection, parts: &[Part], artifacts: bool, pinned: &str) -> Resu
         .map(|(name, _, _)| name.to_string())
         .collect::<BTreeSet<_>>();
     fields.insert("kind".into());
+    let mut model_fields = fields.clone();
     for p in parts
         .iter()
         .filter(|p| matches!(p.table, CatalogTable::Models) == artifacts)
@@ -282,6 +285,11 @@ fn views(db: &Connection, parts: &[Part], artifacts: bool, pinned: &str) -> Resu
             params![category, p.key],
         )
         .context(EngineSnafu)?;
+        if let Some(schema) = &p.schema {
+            fields.extend(schema.all.columns.keys().cloned());
+            model_fields.extend(schema.model_fields().columns.keys().cloned());
+            continue;
+        }
         let encoded: String = db
             .query_row(
                 "SELECT fields FROM imported WHERE segment=?",
@@ -289,15 +297,19 @@ fn views(db: &Connection, parts: &[Part], artifacts: bool, pinned: &str) -> Resu
                 |r| r.get(0),
             )
             .context(EngineSnafu)?;
-        fields.extend(
-            serde_json::from_str::<Vec<String>>(&encoded)
-                .context(DocumentSnafu { segment: &p.key })?,
-        );
+        let legacy = serde_json::from_str::<Vec<String>>(&encoded)
+            .context(DocumentSnafu { segment: &p.key })?;
+        model_fields.extend(legacy.iter().cloned());
+        fields.extend(legacy);
     }
     for name in names {
         let mut columns = Vec::new();
         let mut used = BTreeSet::new();
-        for key in &fields {
+        for key in if name == names[1] {
+            &model_fields
+        } else {
+            &fields
+        } {
             let col = sql_column_name(name, key);
             ensure!(
                 !col.contains('\0') && used.insert(col.to_ascii_lowercase()),

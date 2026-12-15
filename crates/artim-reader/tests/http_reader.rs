@@ -74,7 +74,6 @@ async fn sql_needs_only_head_snapshot_and_catalog_over_http() {
     for key in [
         "HEAD".to_owned(),
         format!("snapshots/{}.json", head.snapshot.digest.path()),
-        catalog_key.clone(),
     ] {
         let path = static_root.join(&key);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -92,6 +91,17 @@ async fn sql_needs_only_head_snapshot_and_catalog_over_http() {
                 .unwrap();
         }
     });
+    // Only HEAD and the snapshot are available on this HTTP server.
+    let schema = ArtimReader::builder(&url)
+        .cache_dir(root.path().join("schema-cache"))
+        .database_schema()
+        .await
+        .unwrap();
+    assert!(schema.tables["artifacts"].columns.contains_key("width"));
+    assert!(!schema.tables["artifact_files"].columns["role"].optional);
+    let path = static_root.join(&catalog_key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::copy(registry_root.join(&catalog_key), path).unwrap();
     let statement = "SELECT version FROM models WHERE width = 960 AND format = 'onnx'";
     let result = ArtimReader::builder(&url)
         .cache_dir(root.path().join("cache"))

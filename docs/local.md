@@ -3,8 +3,9 @@
 Use `artim local` for immediate file CRUD in a dedicated directory. No server,
 remote credentials, Git checkout or publication is required. The Rust API is
 [artim-repository](../crates/artim-repository/src/lib.rs). The local database
-is the source of truth. The separate snapshot registry has its own commands
-and storage format. Keep their roots separate.
+is the source of truth. Use [local push and pull](sync.md) to exchange
+changes with a remote file log. Use separate directories for the SQLite
+repository and any filesystem destination.
 
 ## Try it
 
@@ -46,7 +47,7 @@ record. Metadata must be a JSON object. Updates use JSON Merge Patch, so
   hashes once per distinct content. `file_index` joins the two tables.
 - `blobs/<first two hex digits>/<full BLAKE3>` stores immutable bytes.
   BLAKE3 is the storage key. The SHA-256 is over the raw file bytes for
-  future Git LFS integration. It is distinct from a Git object ID.
+  Git LFS integration. It is distinct from a Git object ID.
 - Import streams to a temporary file while hashing. The blob is installed
   without overwriting existing content before SQLite commits the reference.
   An existing blob must match both hashes and the length. An input failure

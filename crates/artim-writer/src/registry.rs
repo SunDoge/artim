@@ -10,6 +10,7 @@ use artim_core::{
     },
     store::{ByteReader, hash_reader},
 };
+use futures_util::{TryStreamExt, stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{
@@ -24,6 +25,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
+    #[snafu(transparent)]
+    Segment { source: artim_core::segment::Error },
     #[snafu(transparent)]
     Staging { source: staging::Error },
     #[snafu(display("catalog row exceeds {MAX_SEGMENT_BYTES} bytes"))]
@@ -449,6 +452,7 @@ impl RegistryWriter {
             append_row(&mut group_rows, "groups", &group)?;
         }
         let base = current.as_ref().map(|(_, snapshot, _, _)| snapshot);
+        let mut schemas = BTreeMap::new();
         let snapshot = Snapshot {
             snapshot_id: uuid::Uuid::new_v4().to_string(),
             published_at,
@@ -459,14 +463,15 @@ impl RegistryWriter {
                 .as_ref()
                 .map(|(head, _, _, _)| head.snapshot.clone()),
             model_catalog: self
-                .save_catalog(base, CatalogTable::Models, &model_rows)
+                .save_catalog(base, &mut schemas, CatalogTable::Models, &model_rows)
                 .await?,
             model_files_catalog: self
-                .save_catalog(base, CatalogTable::ModelFiles, &file_rows)
+                .save_catalog(base, &mut schemas, CatalogTable::ModelFiles, &file_rows)
                 .await?,
             groups: self
-                .save_catalog(base, CatalogTable::Groups, &group_rows)
+                .save_catalog(base, &mut schemas, CatalogTable::Groups, &group_rows)
                 .await?,
+            schemas,
             managed_blobs: managed.into_values().collect(),
         };
         let bytes = serialize("snapshot", &snapshot)?;
@@ -496,6 +501,7 @@ impl RegistryWriter {
     async fn save_catalog(
         &self,
         base: Option<&Snapshot>,
+        schemas: &mut BTreeMap<artim_core::Digest, artim_core::segment::SegmentSchema>,
         table: CatalogTable,
         bytes: &[u8],
     ) -> Result<Catalog> {
@@ -555,6 +561,19 @@ impl RegistryWriter {
             parts.push(r);
             rest = &rest[end..];
         }
+        let mut offset = 0;
+        for part in &parts {
+            let end = offset + part.size as usize;
+            let schema = match base.and_then(|s| s.schemas.get(&part.digest)) {
+                Some(schema) => schema.clone(),
+                None => artim_core::segment::SegmentSchema::infer(
+                    &catalog_key(table, part),
+                    &bytes[offset..end],
+                )?,
+            };
+            schemas.insert(part.digest.clone(), schema);
+            offset = end;
+        }
         Ok(Catalog::Segments(parts))
     }
 
@@ -569,6 +588,17 @@ impl RegistryWriter {
         expected: &Snapshot,
         previous: Option<&Head>,
     ) -> Result<(Vec<u8>, Vec<String>)> {
+        let (bytes, files) = self.publication_refs_since(expected, previous).await?;
+        Ok((bytes, files.into_keys().collect()))
+    }
+
+    /// Keep verified references so publishers can verify remote bytes
+    /// without reading each local blob a second time.
+    pub async fn publication_refs_since(
+        &self,
+        expected: &Snapshot,
+        previous: Option<&Head>,
+    ) -> Result<(Vec<u8>, BTreeMap<String, FileRef>)> {
         let (head, snapshot, head_bytes) = read_head(&self.store).await?;
         ensure!(
             &snapshot == expected,
@@ -578,7 +608,7 @@ impl RegistryWriter {
         );
         let files = publication_delta(&self.store, &head, previous).await?;
         verify_publication_files(&self.store, &files).await?;
-        Ok((head_bytes, files.into_keys().collect()))
+        Ok((head_bytes, files))
     }
 
     /// Copy the expected current snapshot and its history to another store.
@@ -638,6 +668,7 @@ async fn compact_locked(store: &dyn ObjectStore) -> Result<Snapshot> {
         model_files_catalog: current.model_files_catalog.clone(),
         groups: current.groups.clone(),
         managed_blobs: current.managed_blobs.clone(),
+        schemas: current.schemas.clone(),
     };
     let bytes = serialize("snapshot", &compacted)?;
     let reference = FileRef::new(&bytes);
@@ -764,6 +795,112 @@ fn blob_reference(reference: FileRef) -> BlobRef {
     }
 }
 
+/// A single append to a file log. Only the new objects need local paths.
+pub struct FileDelta {
+    pub head: Head,
+    pub base: Option<Head>,
+    pub files: BTreeMap<String, FileRef>,
+}
+
+impl FileDelta {
+    fn changes(&self, previous: Option<&Head>) -> Result<BTreeMap<String, FileRef>> {
+        if previous == Some(&self.head) {
+            return Ok(BTreeMap::new());
+        }
+        ensure!(
+            previous == self.base.as_ref()
+                && self.files.get(&snapshot_key(&self.head.snapshot)) == Some(&self.head.snapshot),
+            DivergedHistorySnafu
+        );
+        Ok(self.files.clone())
+    }
+
+    pub async fn upload(
+        &self,
+        root: &Path,
+        target: &dyn ObjectStore,
+        progress: &UploadProgress,
+    ) -> Result<()> {
+        with_mutation_lock(target, async {
+            progress.emit(UploadEvent::Preparing);
+            let (previous, condition) =
+                match target.get_versioned(HEAD).await.context(StoreSnafu)? {
+                    None => (None, CasCondition::CreateOnly),
+                    Some((raw, version)) => {
+                        let head = Head::decode_log(&raw)?;
+                        load_verified(target, &snapshot_key(&head.snapshot), &head.snapshot)
+                            .await?;
+                        (Some(head), CasCondition::Matches(version))
+                    }
+                };
+            let files = self.changes(previous.as_ref())?;
+            if files.is_empty() {
+                progress.emit(UploadEvent::Complete);
+                return Ok(());
+            }
+            install_delta(
+                &LocalStore::new(root),
+                target,
+                progress,
+                files,
+                &serialize(HEAD, &self.head)?,
+                &condition,
+            )
+            .await
+        })
+        .await
+    }
+}
+
+/// Both publication formats use the same immutable transfers and final HEAD commit.
+pub enum Publication<'a> {
+    Catalog(&'a Snapshot),
+    Log(&'a FileDelta),
+}
+
+impl<'a> From<&'a Snapshot> for Publication<'a> {
+    fn from(value: &'a Snapshot) -> Self {
+        Self::Catalog(value)
+    }
+}
+impl<'a> From<&'a FileDelta> for Publication<'a> {
+    fn from(value: &'a FileDelta) -> Self {
+        Self::Log(value)
+    }
+}
+impl Publication<'_> {
+    pub fn identity(&self) -> (&str, u64) {
+        match self {
+            Self::Catalog(s) => (&s.snapshot_id, s.sequence),
+            Self::Log(d) => (&d.head.snapshot_id, d.head.sequence),
+        }
+    }
+    pub fn decode_head(&self, raw: &[u8]) -> artim_core::registry::Result<Head> {
+        match self {
+            Self::Catalog(_) => Head::decode(raw),
+            Self::Log(_) => Head::decode_log(raw),
+        }
+    }
+    pub async fn files_since(
+        &self,
+        root: &Path,
+        previous: Option<&Head>,
+    ) -> Result<(Vec<u8>, BTreeMap<String, FileRef>)> {
+        match self {
+            Self::Catalog(snapshot) => {
+                RegistryWriter::open_local(root)
+                    .publication_refs_since(snapshot, previous)
+                    .await
+            }
+            Self::Log(delta) => {
+                let files = delta.changes(previous)?;
+                verify_publication_files(&LocalStore::new(root), &files).await?;
+                Ok((serialize(HEAD, &delta.head)?, files))
+            }
+        }
+    }
+}
+
 /// Copy a verified publish history. Install HEAD only after every file has been read back.
 pub async fn sync_store(source: &dyn ReadStore, target: &dyn ObjectStore) -> Result<Snapshot> {
     sync_store_with_progress(source, target, &UploadProgress::default()).await
@@ -795,38 +932,53 @@ async fn sync_locked(
         progress.emit(UploadEvent::Complete);
         return Ok(snapshot);
     }
-    for (key, reference) in files {
-        if key.starts_with("blobs/") {
-            let mut reader = source.open(&key).await.context(StoreSnafu)?;
-            let mut tracked = UploadReader {
-                reader: reader.as_mut(),
-                key: &key,
-                total: reference.size,
-                completed: 0,
-                progress,
-            };
-            target
-                .put_immutable_stream(&key, &mut tracked, &reference)
-                .await
-                .context(StoreSnafu)?;
-            progress.emit(UploadEvent::Verifying);
-            verify_blob(target, &key, &reference).await?;
-        } else {
-            let bytes = load_verified(source, &key, &reference).await?;
-            target
-                .put_immutable(&key, &bytes)
-                .await
-                .context(StoreSnafu)?;
-            load_verified(target, &key, &reference).await?;
-        }
-    }
+    install_delta(source, target, progress, files, &head_bytes, &condition).await?;
+    Ok(snapshot)
+}
+
+async fn install_delta(
+    source: &dyn ReadStore,
+    target: &dyn ObjectStore,
+    progress: &UploadProgress,
+    files: BTreeMap<String, FileRef>,
+    head_bytes: &[u8],
+    condition: &CasCondition,
+) -> Result<()> {
+    stream::iter(files.into_iter().map(Ok))
+        .try_for_each_concurrent(3, |(key, reference)| async move {
+            if key.starts_with("blobs/") {
+                let mut reader = source.open(&key).await.context(StoreSnafu)?;
+                let mut tracked = UploadReader {
+                    reader: reader.as_mut(),
+                    key: &key,
+                    total: reference.size,
+                    completed: 0,
+                    progress,
+                };
+                target
+                    .put_immutable_stream(&key, &mut tracked, &reference)
+                    .await
+                    .context(StoreSnafu)?;
+                progress.emit(UploadEvent::Verifying);
+                verify_blob(target, &key, &reference).await?;
+            } else {
+                let bytes = load_verified(source, &key, &reference).await?;
+                target
+                    .put_immutable(&key, &bytes)
+                    .await
+                    .context(StoreSnafu)?;
+                load_verified(target, &key, &reference).await?;
+            }
+            Ok::<_, Error>(())
+        })
+        .await?;
     progress.emit(UploadEvent::PublishingHead);
     target
-        .put_mutable_cas(HEAD, &head_bytes, &condition)
+        .put_mutable_cas(HEAD, head_bytes, condition)
         .await
         .context(StoreSnafu)?;
     progress.emit(UploadEvent::Complete);
-    Ok(snapshot)
+    Ok(())
 }
 
 struct UploadReader<'a> {

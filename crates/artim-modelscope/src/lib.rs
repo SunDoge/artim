@@ -9,17 +9,18 @@
 use artim_core::{
     ArtifactFile, ArtifactSource, BlobRef, Model, ModelRecord, Snapshot,
     digest::{Algorithm, Digest as ContentHash, ParseDigestError},
-    registry::{FileRef, Head, SnapshotReader, snapshot_key},
+    registry::{FileRef, SnapshotReader, snapshot_key},
     store::{Error as StoreError, LocalStore, ObjectStore, ReadStore, hash_reader},
 };
 use artim_writer::{
     BackendCapabilities, HeadUpdateCapability, PublicationReceipt, RegistryWriter,
-    SnapshotPublisher, UploadEvent, UploadProgress,
+    SnapshotPublisher, UploadEvent, UploadProgress, registry::Publication,
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt, stream};
 
+use artim_core::store::ByteReader;
 use reqwest::{
     Client, StatusCode,
     header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, USER_AGENT},
@@ -349,11 +350,13 @@ impl ModelScopePublisher {
             .await
     }
 
-    pub async fn publish_with_progress(
+    pub async fn publish_with_progress<'a>(
         &self,
-        snapshot: &Snapshot,
+        snapshot: impl Into<Publication<'a>>,
         progress: &UploadProgress,
     ) -> Result<ModelScopePublication> {
+        let snapshot = snapshot.into();
+        let (snapshot_id, sequence) = snapshot.identity();
         progress.emit(UploadEvent::Preparing);
         validate_repo_id(&self.repository_id)?;
         validate_prefix(&self.prefix)?;
@@ -373,7 +376,7 @@ impl ModelScopePublisher {
                 &parent,
             )
             .await?;
-            let remote = Head::decode(&bytes).context(RegistrySnafu)?;
+            let remote = snapshot.decode_head(&bytes).context(RegistrySnafu)?;
             let key = snapshot_key(&remote.snapshot);
             verify_file(
                 &client,
@@ -388,38 +391,47 @@ impl ModelScopePublisher {
         } else {
             None
         };
-        let (head_bytes, keys) = RegistryWriter::open_local(&self.source_root)
-            .publication_files_since(snapshot, previous.as_ref())
+        let (head_bytes, keys) = snapshot
+            .files_since(&self.source_root, previous.as_ref())
             .await
             .context(WriterSnafu)?;
 
         let mut pending = Vec::new();
-        for key in &keys {
-            let file = publication_file(&self.source_root, &self.prefix, key)?;
-            if !existing.contains(&file.remote_path) {
-                pending.push(file);
+        let mut reused = Vec::new();
+        for (key, expected) in &keys {
+            let file = publication_file(&self.source_root, &self.prefix, key, expected)?;
+            if existing.contains(&file.remote_path) {
+                reused.push(file);
             } else {
-                progress.emit(UploadEvent::Verifying);
-                verify_files(
-                    &client,
-                    &self.endpoint,
-                    &self.repository_id,
-                    &parent,
-                    std::slice::from_ref(&file),
-                )
-                .await?;
+                pending.push(file);
             }
         }
-
+        if !reused.is_empty() {
+            progress.emit(UploadEvent::Verifying);
+            verify_files(
+                &client,
+                &self.endpoint,
+                &self.repository_id,
+                &parent,
+                &reused,
+            )
+            .await?;
+        }
         let mut last_commit = None;
         for batch in pending.chunks(COMMIT_BATCH_SIZE) {
-            let mut operations = Vec::with_capacity(batch.len());
-            for file in batch {
-                operations.push(
-                    prepare_operation(&client, &self.endpoint, &self.repository_id, file, progress)
-                        .await?,
-                );
-            }
+            let operations: Vec<_> = stream::iter(batch.iter().map(prepare_operation))
+                .buffered(4)
+                .try_collect()
+                .await?;
+            upload_batch(
+                &client,
+                &self.endpoint,
+                &self.repository_id,
+                batch,
+                &operations,
+                progress,
+            )
+            .await?;
             progress.emit(UploadEvent::CommittingFiles);
             last_commit = Some(
                 create_commit(
@@ -428,10 +440,7 @@ impl ModelScopePublisher {
                     &self.repository_id,
                     &self.branch,
                     operations,
-                    &format!(
-                        "Upload Artim snapshot {} immutable content",
-                        snapshot.snapshot_id
-                    ),
+                    &format!("Upload Artim snapshot {} immutable content", snapshot_id),
                 )
                 .await?,
             );
@@ -462,7 +471,7 @@ impl ModelScopePublisher {
                 vec![head_operation],
                 &format!(
                     "Publish Artim snapshot {} (sequence {})",
-                    snapshot.snapshot_id, snapshot.sequence
+                    snapshot_id, sequence
                 ),
             )
             .await?;
@@ -483,8 +492,8 @@ impl ModelScopePublisher {
             repository_id: self.repository_id.clone(),
             commit_id,
             branch: self.branch.clone(),
-            snapshot_id: snapshot.snapshot_id.clone(),
-            sequence: snapshot.sequence,
+            snapshot_id: snapshot_id.to_owned(),
+            sequence,
         })
     }
 }
@@ -625,6 +634,27 @@ impl ReadStore for ModelScopeReadStore {
         Ok(bytes)
     }
 
+    async fn open(&self, key: &str) -> std::result::Result<Box<ByteReader<'static>>, StoreError> {
+        if self.cache.exists(key).await? {
+            return self.cache.open(key).await;
+        }
+        let response = download_response(
+            &self.client,
+            &self.endpoint,
+            &self.repository_id,
+            &format!("{}/{}", self.prefix, key),
+            &self.commit_id,
+        )
+        .await
+        .map_err(|source| StoreError::Remote {
+            source: Box::new(source),
+            operation: "streaming ModelScope file",
+            key: key.into(),
+        })?;
+        let stream = response.bytes_stream().map_err(io::Error::other);
+        Ok(Box::new(StreamReader::new(Box::pin(stream))))
+    }
+
     async fn exists(&self, key: &str) -> std::result::Result<bool, StoreError> {
         if self.cache.exists(key).await? {
             return Ok(true);
@@ -724,7 +754,7 @@ struct CommitRequest<'a> {
 #[derive(Serialize)]
 struct LfsBatchRequest<'a> {
     operation: &'static str,
-    objects: [LfsObject<'a>; 1],
+    objects: Vec<LfsObject<'a>>,
 }
 
 #[derive(Serialize)]
@@ -733,34 +763,12 @@ struct LfsObject<'a> {
     size: u64,
 }
 
-async fn prepare_operation<'a>(
-    client: &Client,
-    endpoint: &str,
-    repository_id: &str,
-    file: &'a PublicationFile,
-    progress: &UploadProgress,
-) -> Result<CommitAction<'a>> {
+async fn prepare_operation(file: &PublicationFile) -> Result<CommitAction<'_>> {
     let path = &file.remote_path;
-    let size = tokio::fs::metadata(&file.local_path)
-        .await
-        .context(IoSnafu {
-            operation: "reading publication file metadata",
-            path: &file.local_path,
-        })?
-        .len();
+    let size = file.expected.size;
     if is_lfs(path, size) {
         let reference = hash_file(&file.local_path, Algorithm::Sha256).await?;
         let oid = reference.digest.to_string();
-        upload_lfs(
-            client,
-            endpoint,
-            repository_id,
-            &oid,
-            reference.size,
-            file,
-            progress,
-        )
-        .await?;
         Ok(CommitAction {
             action: "create",
             path,
@@ -795,21 +803,36 @@ fn is_lfs(path: &str, size: u64) -> bool {
     size >= LFS_THRESHOLD || path.contains("/blobs/")
 }
 
-async fn upload_lfs(
+async fn upload_batch(
     client: &Client,
     endpoint: &str,
     repository_id: &str,
-    oid: &str,
-    size: u64,
-    file: &PublicationFile,
+    files: &[PublicationFile],
+    actions: &[CommitAction<'_>],
     progress: &UploadProgress,
 ) -> Result<()> {
+    let mut seen = HashSet::new();
+    let pending: Vec<_> = files
+        .iter()
+        .zip(actions)
+        .filter(|(_, a)| a.kind == "lfs" && seen.insert(&a.sha256))
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let objects = pending
+        .iter()
+        .map(|(_, action)| LfsObject {
+            oid: &action.sha256,
+            size: action.size,
+        })
+        .collect();
     let url = format!("{endpoint}/api/v1/repos/models/{repository_id}/info/lfs/objects/batch");
     let response = client
         .post(url)
         .json(&LfsBatchRequest {
             operation: "upload",
-            objects: [LfsObject { oid, size }],
+            objects,
         })
         .send()
         .await
@@ -823,60 +846,66 @@ async fn upload_lfs(
         .context(InvalidResponseSnafu {
             operation: "validating ModelScope LFS blob",
         })?;
-    let Some(object) = objects
-        .iter()
-        .find(|object| object.get("oid").and_then(Value::as_str) == Some(oid))
-    else {
-        // ModelScope omits objects already in LFS. Publication verifies the
-        // resolved bytes at the new path before advancing Registry HEAD.
-        return Ok(());
-    };
-    if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
-        return RejectedLfsObjectSnafu {
-            oid,
-            reason: error.to_string(),
-        }
-        .fail();
-    }
-    let upload_url = object
-        .pointer("/actions/upload/href")
-        .and_then(Value::as_str);
-    if let Some(upload_url) = upload_url {
-        let input = tokio::fs::File::open(&file.local_path)
-            .await
-            .context(IoSnafu {
-                operation: "opening ModelScope LFS upload source",
-                path: &file.local_path,
-            })?;
-        let path = file.remote_path.clone();
-        let progress = progress.clone();
-        let mut completed = 0;
-        progress.emit(UploadEvent::Bytes {
-            path: Some(&path),
-            completed,
-            total: size,
-        });
-        let stream = ReaderStream::new(input).map_ok(move |chunk| {
-            completed += chunk.len() as u64;
-            progress.emit(UploadEvent::Bytes {
-                path: Some(&path),
-                completed,
-                total: size,
-            });
-            chunk
-        });
-        let response = client
-            .put(upload_url)
-            .header(reqwest::header::CONTENT_LENGTH, size)
-            .body(reqwest::Body::wrap_stream(stream))
-            .send()
-            .await
-            .context(HttpSnafu {
-                operation: "uploading ModelScope LFS blob",
-            })?;
-        ensure_success(response, "uploading ModelScope LFS blob").await?;
-    }
-    Ok(())
+    // ModelScope omits objects already present in LFS. Verify every
+    // resolved path against its snapshot reference before committing HEAD.
+    stream::iter(pending.into_iter().map(Ok))
+        .try_for_each_concurrent(4, |(file, action)| async move {
+            let oid = action.sha256.as_str();
+            let size = action.size;
+            let Some(object) = objects
+                .iter()
+                .find(|obj| obj.get("oid").and_then(Value::as_str) == Some(oid))
+            else {
+                return Ok(());
+            };
+            if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
+                return RejectedLfsObjectSnafu {
+                    oid,
+                    reason: error.to_string(),
+                }
+                .fail();
+            }
+            let upload_url = object
+                .pointer("/actions/upload/href")
+                .and_then(Value::as_str);
+            if let Some(upload_url) = upload_url {
+                let input = tokio::fs::File::open(&file.local_path)
+                    .await
+                    .context(IoSnafu {
+                        operation: "opening ModelScope LFS upload source",
+                        path: &file.local_path,
+                    })?;
+                let path = file.remote_path.clone();
+                let progress = progress.clone();
+                let mut completed = 0;
+                progress.emit(UploadEvent::Bytes {
+                    path: Some(&path),
+                    completed,
+                    total: size,
+                });
+                let stream = ReaderStream::with_capacity(input, 256 * 1024).map_ok(move |chunk| {
+                    completed += chunk.len() as u64;
+                    progress.emit(UploadEvent::Bytes {
+                        path: Some(&path),
+                        completed,
+                        total: size,
+                    });
+                    chunk
+                });
+                let response = client
+                    .put(upload_url)
+                    .header(reqwest::header::CONTENT_LENGTH, size)
+                    .body(reqwest::Body::wrap_stream(stream))
+                    .send()
+                    .await
+                    .context(HttpSnafu {
+                        operation: "uploading ModelScope LFS blob",
+                    })?;
+                ensure_success(response, "uploading ModelScope LFS blob").await?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 async fn create_commit(
@@ -1058,14 +1087,21 @@ fn is_commit_id(revision: &str) -> bool {
 
 #[derive(Clone, Debug)]
 struct PublicationFile {
+    expected: FileRef,
     local_path: PathBuf,
     remote_path: String,
 }
 
-fn publication_file(source_root: &Path, prefix: &str, key: &str) -> Result<PublicationFile> {
+fn publication_file(
+    source_root: &Path,
+    prefix: &str,
+    key: &str,
+    expected: &FileRef,
+) -> Result<PublicationFile> {
     let local_path = source_root.join(key);
     ensure!(local_path.is_file(), MissingHeadSnafu { path: local_path });
     Ok(PublicationFile {
+        expected: expected.clone(),
         local_path,
         remote_path: format!("{prefix}/{}", slash_path(Path::new(key))?),
     })
@@ -1124,19 +1160,18 @@ async fn verify_files(
     commit: &str,
     files: &[PublicationFile],
 ) -> Result<()> {
-    for file in files {
-        let expected = hash_file(&file.local_path, Algorithm::Blake3).await?;
-        verify_file(
-            client,
-            endpoint,
-            repository_id,
-            commit,
-            &file.remote_path,
-            &expected,
-        )
-        .await?;
-    }
-    Ok(())
+    stream::iter(files.iter().map(Ok))
+        .try_for_each_concurrent(4, |file| {
+            verify_file(
+                client,
+                endpoint,
+                repository_id,
+                commit,
+                &file.remote_path,
+                &file.expected,
+            )
+        })
+        .await
 }
 
 async fn verify_file(
@@ -1186,7 +1221,7 @@ mod tests {
 
         let batch = LfsBatchRequest {
             operation: "upload",
-            objects: [LfsObject {
+            objects: vec![LfsObject {
                 oid: "digest",
                 size: 42,
             }],

@@ -1,9 +1,8 @@
 # Artim
 
-Artim publishes versioned artifacts such as models, datasets, and training
-checkpoints. It queries their metadata and downloads the files for an artifact
-or an installation group.
-It supports local storage, Hugging Face, ModelScope, and S3-compatible storage.
+Artim manages files and searchable JSON metadata in a local SQLite repository.
+It stores each distinct file once by BLAKE3 digest and syncs changes with
+Hugging Face, ModelScope, S3 or a separate directory.
 
 ## Install
 
@@ -26,33 +25,31 @@ below with your shell name and follow the printed setup instructions.
 artim completion zsh --install
 ```
 
-Source installation requires Rust 1.95 or newer:
+To use the file log CLI from this checkout, install it with Rust 1.95 or newer.
 
 ```bash
-cargo install --locked --git https://github.com/SunDoge/artim --tag v0.1.0 artim-cli
+cargo install --locked --path crates/artim-cli
 ```
 
 ## Use
 
-Set `registry_url` to your Artim registry URL. Copy an object ID from the listing
-and set `artifact_id` to download its files.
-
 ```bash
-artim --registry "$registry_url" list
-artim --registry "$registry_url" pull --id "$artifact_id"
+export ARTIM_REGISTRY=./repo
+artim local init
+printf 'example' > input.bin
+id=$(artim local add input.bin --metadata '{"step":10}')
+artim local sql "SELECT id, size FROM file_index WHERE metadata ->> 'step' >= 10"
+artim local get "$id" restored.bin
+artim local push "file://$PWD/remote"
 ```
-
-For a multi-component model, use `artim groups` and `artim plan` to see what a
-runnable installation requires.
 
 ## Documentation
 
 - [Manage local files with SQLite and BLAKE3](docs/local.md)
-- [Publish artifacts and installation groups](docs/publishing.md)
+- [Sync local repositories with HF, ModelScope and S3](docs/sync.md)
 - [CLI queries, downloads, and agent skill](docs/cli.md)
-- [Configure a storage backend](docs/backends.md)
-- [Use the Rust SDK or C ABI](docs/sdk.md)
-- [Storage format](docs/storage-format.md)
+- [Legacy catalog SDK and C ABI](docs/sdk.md)
+- [Legacy catalog storage format](docs/storage-format.md)
 - [Testing and releases](docs/testing.md)
 
 [Apache-2.0](LICENSE)

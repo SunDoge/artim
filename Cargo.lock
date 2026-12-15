@@ -68,8 +68,8 @@ dependencies = [
  "artim-core",
  "artim-huggingface",
  "artim-modelscope",
- "artim-reader",
  "artim-repository",
+ "artim-sync",
  "artim-writer",
  "crossterm",
  "dotenvy",
@@ -82,7 +82,6 @@ dependencies = [
  "snafu",
  "tempfile",
  "tokio",
- "toml",
  "usage-config",
  "usage-rs",
 ]
@@ -199,11 +198,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "artim-sync"
+version = "0.1.4"
+dependencies = [
+ "artim-core",
+ "artim-repository",
+ "artim-writer",
+ "async-trait",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "snafu",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "artim-writer"
 version = "0.1.4"
 dependencies = [
  "artim-core",
  "async-trait",
+ "futures-util",
  "jiff",
  "jsonschema",
  "rusqlite",

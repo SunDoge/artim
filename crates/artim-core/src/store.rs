@@ -18,6 +18,7 @@ pub type ByteReader<'a> = dyn AsyncRead + Unpin + Send + 'a;
 pub enum MutationLock {
     Local(std::fs::File),
     Conditional(ObjectVersion),
+    Journaled(ObjectVersion, std::fs::File),
 }
 
 const MUTATION_LOCK: &str = "locks/mutation";
@@ -187,15 +188,39 @@ pub trait ObjectStore: ReadStore {
         expected: &CasCondition,
     ) -> Result<(), Error>;
 
+    /// Local per-destination journal for a restartable single writer.
+    fn mutation_journal(&self) -> Option<&LocalStore> {
+        None
+    }
+
     /// The conditional lock has no expiry. Expiry would permit an expired
     /// owner to resume deleting while a new owner publishes.
     async fn lock_mutations(&self) -> Result<MutationLock, Error> {
+        // Only a process holding the same local advisory lock may resume.
+        // Never steal a lock based on elapsed time.
+        let journal = self.mutation_journal();
+        let guard = match journal {
+            Some(state) => Some(lock_exclusive(state.root().join("owner.lock")).await?),
+            None => None,
+        };
         let condition = match self.get_versioned(MUTATION_LOCK).await? {
             None => CasCondition::CreateOnly,
             Some((bytes, version)) if bytes == UNLOCKED => CasCondition::Matches(version),
-            Some(_) => return MutationBusySnafu { key: MUTATION_LOCK }.fail(),
+            Some((bytes, version)) => {
+                if let (Some(state), Some(guard)) = (journal, guard)
+                    && let Some((owner, _)) = state.get_versioned("owner").await?
+                    && uuid::Uuid::try_parse_ascii(&owner).is_ok()
+                    && owner == bytes
+                {
+                    return Ok(MutationLock::Journaled(version, guard));
+                }
+                return MutationBusySnafu { key: MUTATION_LOCK }.fail();
+            }
         };
         let owner = uuid::Uuid::new_v4().to_string();
+        if let Some(state) = journal {
+            state.put_mutable("owner", owner.as_bytes()).await?;
+        }
         match self
             .put_mutable_cas(MUTATION_LOCK, owner.as_bytes(), &condition)
             .await
@@ -206,17 +231,25 @@ pub trait ObjectStore: ReadStore {
             result => result?,
         }
         match self.get_versioned(MUTATION_LOCK).await? {
-            Some((bytes, version)) if bytes == owner.as_bytes() => {
-                Ok(MutationLock::Conditional(version))
-            }
+            Some((bytes, version)) if bytes == owner.as_bytes() => Ok(match guard {
+                Some(guard) => MutationLock::Journaled(version, guard),
+                None => MutationLock::Conditional(version),
+            }),
             _ => MutationBusySnafu { key: MUTATION_LOCK }.fail(),
         }
     }
 
     async fn unlock_mutations(&self, lock: MutationLock) -> Result<(), Error> {
-        if let MutationLock::Conditional(version) = lock {
-            self.put_mutable_cas(MUTATION_LOCK, UNLOCKED, &CasCondition::Matches(version))
-                .await?;
+        if let MutationLock::Conditional(version) | MutationLock::Journaled(version, _) = &lock {
+            self.put_mutable_cas(
+                MUTATION_LOCK,
+                UNLOCKED,
+                &CasCondition::Matches(version.clone()),
+            )
+            .await?;
+            if let Some(state) = self.mutation_journal() {
+                state.delete("owner").await?;
+            }
         }
         Ok(())
     }

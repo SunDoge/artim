@@ -2,15 +2,15 @@ use artim_core::{
     ArtifactFile, ArtifactSource, BlobRef, LicenseDocument, Model, ModelRecord, Snapshot,
     digest::{Algorithm, Digest as ContentHash, ParseDigestError, blake3, sha256},
     registry::SnapshotReader,
-    registry::{FileRef, Head, snapshot_key},
+    registry::{FileRef, snapshot_key},
     store::{ByteReader, Error as StoreError, LocalStore, ObjectStore, ReadStore, hash_reader},
 };
 use artim_writer::{
-    BackendCapabilities, HeadUpdateCapability, PublicationReceipt, RegistryWriter,
-    SnapshotPublisher, UploadEvent, UploadProgress, sync_store,
+    BackendCapabilities, HeadUpdateCapability, PublicationReceipt, SnapshotPublisher, UploadEvent,
+    UploadProgress, registry::Publication, sync_store,
 };
 use async_trait::async_trait;
-use futures_util::TryStreamExt;
+use futures_util::{TryStreamExt, stream};
 use hf_hub::{
     HFClient,
     repository::{AddSource, CommitOperation},
@@ -394,6 +394,7 @@ impl HuggingFacePublisher {
         path_in_repository: impl Into<String>,
     ) -> Self {
         self.repository_files.push(PublicationFile {
+            expected: None,
             local_path: local_path.into(),
             remote_path: path_in_repository.into(),
         });
@@ -409,12 +410,14 @@ impl HuggingFacePublisher {
             .await
     }
 
-    pub async fn publish_with_progress(
+    pub async fn publish_with_progress<'a>(
         &self,
-        snapshot: &Snapshot,
+        snapshot: impl Into<Publication<'a>>,
         expected_parent: Option<&str>,
         progress: &UploadProgress,
     ) -> Result<HuggingFacePublication> {
+        let snapshot = snapshot.into();
+        let (snapshot_id, sequence) = snapshot.identity();
         progress.emit(UploadEvent::Preparing);
         validate_prefix(&self.prefix)?;
         let (owner, name) = split_repo_id(&self.repository_id)?;
@@ -449,13 +452,13 @@ impl HuggingFacePublisher {
         let head_path = format!("{}/HEAD", self.prefix);
         let previous = if existing.contains(&head_path) {
             let bytes = download(&repository, &head_path, &parent).await?;
-            let remote = Head::decode(&bytes).context(RegistrySnafu)?;
+            let remote = snapshot.decode_head(&bytes).context(RegistrySnafu)?;
             ensure!(
-                remote.sequence < snapshot.sequence || remote.snapshot_id == snapshot.snapshot_id,
+                remote.sequence < sequence || remote.snapshot_id == snapshot_id,
                 StaleSnapshotSnafu {
                     commit: parent,
                     remote_sequence: remote.sequence,
-                    local_sequence: snapshot.sequence,
+                    local_sequence: sequence,
                 }
             );
             let key = snapshot_key(&remote.snapshot);
@@ -468,14 +471,15 @@ impl HuggingFacePublisher {
         } else {
             None
         };
-        let (head_bytes, keys) = RegistryWriter::open_local(&self.source_root)
-            .publication_files_since(snapshot, previous.as_ref())
+        let (head_bytes, keys) = snapshot
+            .files_since(&self.source_root, previous.as_ref())
             .await
             .context(WriterSnafu)?;
         let already_published = keys.is_empty();
         let files = keys
             .into_iter()
-            .map(|key| PublicationFile {
+            .map(|(key, expected)| PublicationFile {
+                expected: Some(expected),
                 local_path: self.source_root.join(&key),
                 remote_path: format!("{}/{key}", self.prefix),
             })
@@ -508,15 +512,14 @@ impl HuggingFacePublisher {
             progress.emit(UploadEvent::Verifying);
             verify_files(&repository, &reused, &parent).await?;
         }
-        let verified_parent = if pending.is_empty() {
-            parent
-        } else {
+        let mut verified_parent = parent;
+        for batch in pending.chunks(64) {
             let preparation = repository
                 .create_commit()
-                .operations(pending.iter().map(publication_operation).collect())
-                .commit_message(format!("Prepare Artim snapshot {}", snapshot.snapshot_id))
+                .operations(batch.iter().map(publication_operation).collect())
+                .commit_message(format!("Prepare Artim snapshot {}", snapshot_id))
                 .revision(self.branch.clone())
-                .parent_commit(parent)
+                .parent_commit(verified_parent)
                 .maybe_progress(
                     progress
                         .is_enabled()
@@ -529,9 +532,9 @@ impl HuggingFacePublisher {
                 })?;
             let preparation_oid = preparation.commit_oid.context(MissingCommitOidSnafu)?;
             progress.emit(UploadEvent::Verifying);
-            verify_files(&repository, &pending, &preparation_oid).await?;
-            preparation_oid
-        };
+            verify_files(&repository, batch, &preparation_oid).await?;
+            verified_parent = preparation_oid;
+        }
         let commit_oid = if already_published {
             verified_parent
         } else {
@@ -544,7 +547,7 @@ impl HuggingFacePublisher {
                 }])
                 .commit_message(format!(
                     "Publish Artim snapshot {} (sequence {})",
-                    snapshot.snapshot_id, snapshot.sequence
+                    snapshot_id, sequence
                 ))
                 .revision(self.branch.clone())
                 .parent_commit(verified_parent.clone())
@@ -561,8 +564,8 @@ impl HuggingFacePublisher {
             repository_id: self.repository_id.clone(),
             commit_oid,
             branch: self.branch.clone(),
-            snapshot_id: snapshot.snapshot_id.clone(),
-            sequence: snapshot.sequence,
+            snapshot_id: snapshot_id.to_owned(),
+            sequence,
         })
     }
 
@@ -1210,6 +1213,7 @@ async fn download(
 
 #[derive(Clone)]
 struct PublicationFile {
+    expected: Option<FileRef>,
     local_path: PathBuf,
     remote_path: String,
 }
@@ -1287,45 +1291,51 @@ async fn verify_files(
     files: &[PublicationFile],
     commit_oid: &str,
 ) -> Result<()> {
-    for file in files {
-        let mut local = tokio::fs::File::open(&file.local_path)
-            .await
-            .context(IoSnafu {
-                operation: "opening source file for verification",
-                path: &file.local_path,
-            })?;
-        let expected = hash_reader(&mut local, Algorithm::Blake3)
-            .await
-            .context(IoSnafu {
-                operation: "hashing source file for verification",
-                path: &file.local_path,
-            })?;
-        let (_, stream) = repository
-            .download_file_stream()
-            .filename(file.remote_path.clone())
-            .revision(commit_oid.to_owned())
-            .send()
-            .await
-            .context(HubSnafu {
-                operation: "verifying published file",
-            })?;
-        let mut remote = StreamReader::new(stream.map_err(io::Error::other))
-            .take(expected.size.saturating_add(1));
-        let actual = hash_reader(&mut remote, Algorithm::Blake3)
-            .await
-            .context(IoSnafu {
-                operation: "hashing published file",
-                path: Path::new(&file.remote_path),
-            })?;
-        ensure!(
-            actual == expected,
-            VerificationSnafu {
-                path: &file.remote_path,
-                commit: commit_oid,
-            }
-        );
-    }
-    Ok(())
+    stream::iter(files.iter().map(Ok))
+        .try_for_each_concurrent(4, |file| async move {
+            let expected = if let Some(reference) = &file.expected {
+                reference.clone()
+            } else {
+                let mut local = tokio::fs::File::open(&file.local_path)
+                    .await
+                    .context(IoSnafu {
+                        operation: "opening source file for verification",
+                        path: &file.local_path,
+                    })?;
+                hash_reader(&mut local, Algorithm::Blake3)
+                    .await
+                    .context(IoSnafu {
+                        operation: "hashing source file for verification",
+                        path: &file.local_path,
+                    })?
+            };
+            let (_, stream) = repository
+                .download_file_stream()
+                .filename(file.remote_path.clone())
+                .revision(commit_oid.to_owned())
+                .send()
+                .await
+                .context(HubSnafu {
+                    operation: "verifying published file",
+                })?;
+            let mut remote = StreamReader::new(stream.map_err(io::Error::other))
+                .take(expected.size.saturating_add(1));
+            let actual = hash_reader(&mut remote, Algorithm::Blake3)
+                .await
+                .context(IoSnafu {
+                    operation: "hashing published file",
+                    path: Path::new(&file.remote_path),
+                })?;
+            ensure!(
+                actual == expected,
+                VerificationSnafu {
+                    path: &file.remote_path,
+                    commit: commit_oid,
+                }
+            );
+            Ok(())
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -1368,6 +1378,7 @@ mod tests {
         let source = directory.path().join("README.md");
         std::fs::write(&source, b"metadata").unwrap();
         let file = |remote_path: &str| PublicationFile {
+            expected: None,
             local_path: source.clone(),
             remote_path: remote_path.into(),
         };

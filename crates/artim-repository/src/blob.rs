@@ -121,6 +121,21 @@ pub(crate) struct Staged {
     file: NamedTempFile,
 }
 impl Staged {
+    pub fn verified(file: tempfile::TempPath, content: Content) -> Result<Self> {
+        let path: &Path = file.as_ref();
+        let input = File::open(path).context(IoSnafu {
+            operation: "verify downloaded blob",
+            path,
+        })?;
+        ensure!(
+            transfer(&input, io::sink(), path)? == content,
+            IntegritySnafu { path }
+        );
+        Ok(Self {
+            file: NamedTempFile::from_parts(input, file),
+            content,
+        })
+    }
     pub fn new(root: &Path, input: impl Read) -> Result<Self> {
         let mut file = NamedTempFile::new_in(root).context(IoSnafu {
             operation: "stage blob in",

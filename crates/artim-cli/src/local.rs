@@ -1,4 +1,4 @@
-//! Commands that never stage, publish, or access a remote registry.
+//! Manage local files. Only explicit push and pull commands contact a remote.
 use artim_repository::{Metadata, Repository};
 use snafu::{ResultExt, Snafu};
 use std::{
@@ -8,7 +8,7 @@ use std::{
 };
 use usage_rs::{Args, Subcommands};
 
-/// Manage offline files immediately in index.sqlite and blobs/
+/// Manage local files, query metadata and sync with remote storage
 #[derive(Debug, Args)]
 pub struct Options {
     #[usage(subcommand)]
@@ -17,6 +17,8 @@ pub struct Options {
 
 #[derive(Debug, Subcommands)]
 enum Action {
+    Push(super::sync::Push),
+    Pull(super::sync::Pull),
     Init(Init),
     Add(Add),
     List(List),
@@ -133,7 +135,18 @@ fn metadata(value: Option<String>) -> Result<Metadata, Error> {
     serde_json::from_str(value.as_deref().unwrap_or("{}")).context(MetadataSnafu)
 }
 
-pub fn run(options: Options, root: &Path) -> Result<(), Error> {
+pub async fn run(
+    options: Options,
+    root: &Path,
+    settings: &super::Settings,
+) -> Result<(), super::Error> {
+    match options.command {
+        Action::Push(args) => super::sync::push(root, args, settings).await,
+        Action::Pull(args) => super::sync::pull(root, args, settings).await,
+        _ => Ok(offline(options, root)?),
+    }
+}
+fn offline(options: Options, root: &Path) -> Result<(), Error> {
     let mut out = io::stdout().lock();
     if let Action::Init(args) = options.command {
         let path = args.path.as_deref().unwrap_or(root);
@@ -142,7 +155,7 @@ pub fn run(options: Options, root: &Path) -> Result<(), Error> {
     }
     let mut repo = Repository::open(root)?;
     let (record, json) = match options.command {
-        Action::Init(_) => unreachable!(),
+        Action::Init(_) | Action::Push(_) | Action::Pull(_) => unreachable!(),
         Action::Add(args) => (
             repo.add(
                 input(&args.file)?,
@@ -246,7 +259,7 @@ pub fn run(options: Options, root: &Path) -> Result<(), Error> {
     }
 }
 
-fn json_line(out: &mut impl Write, value: &impl serde::Serialize) -> Result<(), Error> {
+pub(super) fn json_line(out: &mut impl Write, value: &impl serde::Serialize) -> Result<(), Error> {
     serde_json::to_writer(&mut *out, value).context(EncodeSnafu)?;
     writeln!(out).context(OutputSnafu)
 }

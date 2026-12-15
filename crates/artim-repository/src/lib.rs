@@ -2,11 +2,11 @@
 //! Content is immutable and is installed before committing a reference.
 pub mod blob;
 mod query;
-pub use query::QueryResult;
+pub use query::{Column, DatabaseSchema, QueryResult, TableSchema};
 
 use blob::{Content, Staged};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{
@@ -46,12 +46,16 @@ pub enum Error {
     Conflict { hash: String },
     #[snafu(display("provide new content, a name or metadata for the update"))]
     EmptyUpdate,
+    #[snafu(display("local records changed during sync, retry against the current state"))]
+    ConcurrentEdit,
+    #[snafu(display("invalid remote file record {id:?}"))]
+    InvalidRecord { id: String },
     #[snafu(display("expected one read-only SQL query"))]
     ReadOnly,
     #[snafu(display("use hex() for binary SQL columns"))]
     Binary,
 }
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct FileRecord {
     pub id: String,
     pub name: Option<String>,
@@ -64,6 +68,19 @@ pub struct FileRecord {
 }
 
 impl FileRecord {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            uuid::Uuid::parse_str(&self.id).is_ok()
+                && self.metadata.is_object()
+                && blob::valid_hash(&self.blake3)
+                && blob::valid_hash(&self.sha256)
+                && self.size >= 0
+                && self.created_at.parse::<jiff::Timestamp>().is_ok()
+                && self.updated_at.parse::<jiff::Timestamp>().is_ok(),
+            InvalidRecordSnafu { id: &self.id }
+        );
+        Ok(())
+    }
     fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get("id")?,
@@ -108,7 +125,13 @@ fn lookup(db: &Connection, id: &str) -> Result<FileRecord> {
 }
 
 fn register(root: &Path, db: &Connection, staged: Staged) -> Result<String> {
-    let c = &staged.content;
+    register_content(db, &staged.content)?;
+    let hash = staged.content.blake3.clone();
+    staged.install(root)?;
+    Ok(hash)
+}
+
+fn register_content(db: &Connection, c: &Content) -> Result<()> {
     let hash = c.blake3.clone();
     db.execute(
         "INSERT INTO blobs(blake3,sha256,size) VALUES(?,?,?) ON CONFLICT(blake3) DO NOTHING",
@@ -122,8 +145,7 @@ fn register(root: &Path, db: &Connection, staged: Staged) -> Result<String> {
         )?,
         ConflictSnafu { hash }
     );
-    staged.install(root)?;
-    Ok(hash)
+    Ok(())
 }
 
 impl Repository {
@@ -273,12 +295,7 @@ impl Repository {
     }
 
     pub fn list(&self) -> Result<Vec<FileRecord>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT * FROM file_index ORDER BY created_at,id")?;
-        Ok(stmt
-            .query_map([], FileRecord::decode)?
-            .collect::<rusqlite::Result<_>>()?)
+        records(&self.db)
     }
 
     pub fn verify(&self, id: &str) -> Result<FileRecord> {
@@ -409,4 +426,74 @@ fn entries(path: &Path) -> Result<fs::ReadDir> {
         operation: "list",
         path,
     })
+}
+
+fn records(db: &Connection) -> Result<Vec<FileRecord>> {
+    let mut stmt = db.prepare("SELECT * FROM file_index ORDER BY created_at,id")?;
+    Ok(stmt
+        .query_map([], FileRecord::decode)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+impl Repository {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Resolve a storage key without treating user metadata as a path.
+    pub fn blob_path(&self, hash: &str) -> Result<PathBuf> {
+        Ok(blob::path(&self.root, hash)?)
+    }
+
+    /// Apply a verified catalog in a single transaction. Downloaded temporary
+    /// files must be on the repository filesystem. Missing content is permitted
+    /// for a metadata-only checkout and can be supplied by a later sync.
+    pub fn restore_records(
+        &mut self,
+        expected: &[FileRecord],
+        next: &[FileRecord],
+        mut downloads: std::collections::HashMap<String, tempfile::TempPath>,
+        required: impl Fn(&FileRecord) -> bool,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(records(&tx)? == expected, ConcurrentEditSnafu);
+        let mut old: std::collections::HashMap<_, _> =
+            expected.iter().map(|row| (&row.id, row)).collect();
+        let required_hashes: std::collections::HashSet<_> = next
+            .iter()
+            .filter(|row| required(row))
+            .map(|row| &row.blake3)
+            .collect();
+        let mut seen = std::collections::HashMap::new();
+        for row in next {
+            row.validate()?;
+            if let Some(previous) = seen.insert(&row.blake3, (&row.sha256, row.size)) {
+                ensure!(
+                    previous == (&row.sha256, row.size),
+                    ConflictSnafu { hash: &row.blake3 }
+                );
+            } else {
+                let content = row.content();
+                register_content(&tx, &content)?;
+                if let Some(file) = downloads.remove(&row.blake3) {
+                    Staged::verified(file, content)?.install(&self.root)?;
+                } else if required_hashes.contains(&row.blake3) {
+                    content.copy_verified(&self.root, io::sink())?;
+                }
+            }
+            if old.remove(&row.id) != Some(row) {
+                tx.execute("INSERT INTO files(id,name,metadata,blake3,created_at,updated_at) VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET name=excluded.name,metadata=excluded.metadata,
+                    blake3=excluded.blake3,created_at=excluded.created_at,updated_at=excluded.updated_at",
+                    params![row.id,row.name,row.metadata,row.blake3,row.created_at,row.updated_at])?;
+            }
+        }
+        for id in old.keys() {
+            tx.execute("DELETE FROM files WHERE id=?", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
