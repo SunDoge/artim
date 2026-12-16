@@ -123,10 +123,16 @@ pub(crate) struct Staged {
 impl Staged {
     pub fn verified(file: tempfile::TempPath, content: Content) -> Result<Self> {
         let path: &Path = file.as_ref();
-        let input = File::open(path).context(IoSnafu {
-            operation: "verify downloaded blob",
-            path,
-        })?;
+        // install() calls sync_all on this handle. Windows requires write
+        // access to flush it, even though verification only reads the bytes.
+        let input = File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .context(IoSnafu {
+                operation: "open downloaded blob for verification and sync",
+                path,
+            })?;
         ensure!(
             transfer(&input, io::sink(), path)? == content,
             IntegritySnafu { path }

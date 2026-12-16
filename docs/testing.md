@@ -41,8 +41,9 @@ PRs can restore caches from `main`, and caches saved by a PR are scoped to it.
 | macOS | Intel and Apple Silicon | `.tar.gz` |
 | Windows | x86-64 and ARM64 | `.zip` |
 
-Pull requests run the workspace checks and loopback sync tests. The six-platform
-matrix runs for an unpublished version on `main` or in a manual workflow run.
+Pull requests also run the file transfer tests on Windows to catch native
+filesystem errors during blob installation. The six-platform matrix runs for
+an unpublished version on `main` or in a manual workflow run.
 Manual runs produce test artifacts. For a new version on `main`, release-plz
 creates a Git tag and drafts the GitHub Release. The workflow verifies the tag
 is in `main` history and points to the source tree used for the binaries before
