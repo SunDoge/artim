@@ -1,21 +1,21 @@
 # Incremental file sync
 
-Use `local push` and `local pull` with a [local SQLite repository](local.md).
+Use `push` and `pull` with a [local SQLite repository](local.md).
 Try it offline with two local clients and a separate transport directory.
 
 ```bash
 work=$(mktemp -d)
 remote="file://$work/remote"
-artim --registry "$work/a" local init
-id=$(printf 'weights' | artim --registry "$work/a" local add -)
-artim --registry "$work/a" local push "$remote" --json
-artim --registry "$work/a" local update "$id" --metadata '{"step":20}'
-artim --registry "$work/a" local push "$remote" --json
+artim --registry "$work/a" init
+id=$(printf 'weights' | artim --registry "$work/a" add -)
+artim --registry "$work/a" push "$remote" --json
+artim --registry "$work/a" update "$id" --metadata '{"step":20}'
+artim --registry "$work/a" push "$remote" --json
 
-artim --registry "$work/b" local pull "$remote" --metadata-only
-artim --registry "$work/b" local list --json
-artim --registry "$work/b" local pull "$remote" --id "$id"
-artim --registry "$work/b" local get "$id" "$work/output"
+artim --registry "$work/b" pull "$remote" --metadata-only
+artim --registry "$work/b" list --json
+artim --registry "$work/b" pull "$remote" --id "$id"
+artim --registry "$work/b" get "$id" "$work/output"
 ```
 
 Replace `remote` with a dedicated destination. Create the Hub repository or
@@ -45,9 +45,7 @@ segments/blake3/<digest>.jsonl
 blobs/blake3/<digest>
 ```
 
-The file log has a dedicated format. Keep older model catalogs on a separate
-prefix. To republish an existing local SQLite repository, push to an empty
-prefix. There is no automatic conversion of remote format 3 catalogs.
+Use an empty prefix for the first push. Only file log format 4 is supported.
 
 Each push records the net changes since the last confirmed snapshot.
 A UTF-8 JSONL segment contains one operation per line, terminated by LF.
@@ -87,7 +85,7 @@ migrations and database pages stay local.
   content and verifies all files. `--metadata-only` fetches the index.
   `--id UUID` fetches the index and verifies just the selected file. Both
   options update the entire local file listing. Download a missing body before
-  using `local get` or pushing to a different, empty destination.
+  using `get` or pushing to a different, empty destination.
 - Retry the same push after a failed response before editing further. Pull
   refuses to overwrite unpushed edits. Diverged histories require manual
   reconciliation in a fresh directory. There is no automatic merge.
@@ -111,7 +109,7 @@ retries. The local index is still scanned.
   runs up to four uploads concurrently. HF delegates uploads to the Hub SDK.
   Retry reuses immutable files already available on the Hub. Artim does not
   persist partial Hub uploads.
-- S3 publishes up to three objects concurrently. For `local push` with blobs
+- S3 publishes up to three objects concurrently. For `push` with blobs
   larger than 16 MiB, Artim keeps up to two parts per object in flight and
   journals the upload ID, part checksums and ETags. Retry the same command
   from the same repository. The source is reread for integrity, and parts

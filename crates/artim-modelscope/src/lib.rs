@@ -6,21 +6,16 @@
 //! implements Artim's `SingleWriter` mode rather than claiming cross-process
 //! compare-and-swap semantics.
 
-use artim_core::{
-    ArtifactFile, ArtifactSource, BlobRef, Model, ModelRecord, Snapshot,
-    digest::{Algorithm, Digest as ContentHash, ParseDigestError},
-    registry::{FileRef, SnapshotReader, snapshot_key},
-    store::{Error as StoreError, LocalStore, ObjectStore, ReadStore, hash_reader},
-};
-use artim_writer::{
-    BackendCapabilities, HeadUpdateCapability, PublicationReceipt, RegistryWriter,
-    SnapshotPublisher, UploadEvent, UploadProgress, registry::Publication,
+use artim_core::Algorithm;
+use artim_sync::{
+    FileDelta, UploadEvent, UploadProgress,
+    protocol::{FileRef, Head, snapshot_key},
+    store::{ByteReader, Error as StoreError, LocalStore, ObjectStore, ReadStore, hash_reader},
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{StreamExt, TryStreamExt, stream};
 
-use artim_core::store::ByteReader;
 use reqwest::{
     Client, StatusCode,
     header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, USER_AGENT},
@@ -32,19 +27,20 @@ use std::{
     collections::HashSet,
     io,
     path::{Component, Path, PathBuf},
-    sync::Arc,
 };
 use tokio::io::AsyncReadExt;
 use tokio_util::io::{ReaderStream, StreamReader};
 
 const DEFAULT_ENDPOINT: &str = "https://www.modelscope.cn";
 const DEFAULT_BRANCH: &str = "master";
-const DEFAULT_PREFIX: &str = "artim";
+const DEFAULT_PREFIX: &str = "artim-files";
 const COMMIT_BATCH_SIZE: usize = 256;
 const LFS_THRESHOLD: u64 = 64 * 1024;
 
 #[derive(Debug, Snafu)]
 pub enum Error {
+    #[snafu(display("missing publication file {}",path.display()))]
+    MissingFile { path: PathBuf },
     #[snafu(display("failed to build ModelScope HTTP client"))]
     HttpClient { source: reqwest::Error },
     #[snafu(display("ModelScope HTTP operation {operation} failed"))]
@@ -74,198 +70,23 @@ pub enum Error {
     InvalidRepoId { repo_id: String },
     #[snafu(display("invalid repository path prefix {prefix:?}"))]
     InvalidPrefix { prefix: String },
-    #[snafu(display("registry source {} has no published HEAD", path.display()))]
-    MissingHead { path: PathBuf },
     #[snafu(display("ModelScope commit response did not contain a commit ID"))]
     MissingCommitId,
     #[snafu(display("ModelScope rejected LFS object {oid}: {reason}"))]
     RejectedLfsObject { oid: String, reason: String },
     #[snafu(display("ModelScope revision {revision:?} does not exist"))]
     MissingRevision { revision: String },
-    #[snafu(display("could not import ModelScope file {path:?}: {source}"))]
-    ManagedImport {
-        source: artim_writer::Error,
-        path: String,
-    },
-    #[snafu(display("invalid content digest for {path:?}"))]
-    InvalidDigest {
-        source: ParseDigestError,
-        path: String,
-    },
     #[snafu(display("published file {path:?} differs from the source bytes at commit {commit}"))]
     Verification { path: String, commit: String },
-    #[snafu(display("local registry storage operation failed"))]
-    Store { source: artim_core::store::Error },
-    #[snafu(display("failed to open remote Snapshot Reader"))]
-    Registry { source: artim_core::registry::Error },
-    #[snafu(display("registry publication or copy failed: {source}"))]
-    Writer { source: artim_writer::Error },
+    #[snafu(display("invalid remote snapshot or HEAD: {source}"))]
+    Protocol { source: artim_sync::protocol::Error },
+    #[snafu(display("preparing file publication failed: {source}"))]
+    Transfer { source: artim_sync::Error },
     #[snafu(display("path is not valid UTF-8: {}", path.display()))]
     NonUtf8Path { path: PathBuf },
-    #[snafu(display("invalid ModelScope import file {path:?}: {reason}"))]
-    ImportFile { path: String, reason: &'static str },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
-
-pub struct ModelScopeImport<'a> {
-    pub repository: &'a str,
-    pub revision: &'a str,
-    pub token: Option<&'a str>,
-    pub proxy: Option<&'a str>,
-    pub files: &'a [String],
-    pub strip_prefix: Option<&'a str>,
-    pub managed_registry: Option<&'a RegistryWriter>,
-}
-
-/// Resolve selected repository files using the pinned tree metadata only.
-pub async fn import_model(
-    options: ModelScopeImport<'_>,
-    object_id: String,
-    mut model: Model,
-) -> Result<(ModelRecord, String)> {
-    let ModelScopeImport {
-        repository,
-        revision,
-        token,
-        proxy,
-        files,
-        strip_prefix,
-        managed_registry,
-    } = options;
-    validate_repo_id(repository)?;
-    ensure!(
-        repository.split('/').all(|part| {
-            part.bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-                && part != "."
-                && part != ".."
-        }),
-        InvalidRepoIdSnafu {
-            repo_id: repository
-        }
-    );
-    ensure!(
-        !files.is_empty(),
-        ImportFileSnafu {
-            path: "",
-            reason: "select at least one file",
-        }
-    );
-    let client = build_client(token, proxy)?;
-    let commit = resolve_revision(&client, DEFAULT_ENDPOINT, repository, revision).await?;
-    let entries = list_entries(&client, DEFAULT_ENDPOINT, repository, &commit).await?;
-    let source = ArtifactSource {
-        repository_uri: format!("{DEFAULT_ENDPOINT}/models/{repository}"),
-        revision: commit.clone(),
-        ..Default::default()
-    };
-    let mut installed = HashSet::new();
-    for path in files {
-        let target = match strip_prefix {
-            Some(prefix) => path
-                .strip_prefix(prefix.trim_end_matches('/'))
-                .and_then(|p| p.strip_prefix('/'))
-                .context(ImportFileSnafu {
-                    path,
-                    reason: "outside strip_prefix",
-                })?,
-            None => path.as_str(),
-        };
-        ensure!(
-            [path.as_str(), target].iter().all(|p| {
-                !p.contains(['\\', ':'])
-                    && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
-            }),
-            ImportFileSnafu {
-                path,
-                reason: "expected a portable repository-relative path",
-            }
-        );
-        ensure!(
-            installed.insert(target.to_ascii_lowercase()),
-            ImportFileSnafu {
-                path,
-                reason: "duplicate installed path",
-            }
-        );
-        let entry = entries
-            .iter()
-            .find(|entry| {
-                entry["Path"].as_str() == Some(path) && entry["Type"].as_str() == Some("blob")
-            })
-            .context(ImportFileSnafu {
-                path,
-                reason: "file missing at pinned commit",
-            })?;
-        let digest = entry["Sha256"].as_str().context(ImportFileSnafu {
-            path,
-            reason: "missing SHA-256",
-        })?;
-        let digest = ContentHash::parse_hex(Algorithm::Sha256, digest)
-            .context(InvalidDigestSnafu { path })?;
-        let size = entry["Size"].as_u64().context(ImportFileSnafu {
-            path,
-            reason: "missing file size",
-        })?;
-        let mut uri = reqwest::Url::parse(&format!(
-            "{DEFAULT_ENDPOINT}/api/v1/models/{repository}/repo"
-        ))
-        .expect("validated ModelScope repository URL");
-        uri.query_pairs_mut()
-            .append_pair("Revision", &commit)
-            .append_pair("FilePath", path);
-        let mut blob = if let Some(registry) = managed_registry {
-            let stream = download_response(&client, DEFAULT_ENDPOINT, repository, path, &commit)
-                .await?
-                .bytes_stream()
-                .map_err(io::Error::other);
-            let expected = FileRef {
-                digest: digest.clone(),
-                size,
-            };
-            let mut blob = registry
-                .store_blob_stream(&mut StreamReader::new(Box::pin(stream)), Some(&expected))
-                .await
-                .context(ManagedImportSnafu { path })?;
-            blob.digests.push(digest);
-            blob
-        } else {
-            BlobRef {
-                digests: vec![digest],
-                size,
-                uris: vec![uri.into()],
-                ..Default::default()
-            }
-        };
-        blob.media_type = if target.ends_with(".json") {
-            "application/json"
-        } else {
-            "application/octet-stream"
-        }
-        .into();
-        model.files.push(ArtifactFile {
-            path: target.into(),
-            blob,
-            source: ArtifactSource {
-                path: path.clone(),
-                ..source.clone()
-            }
-            .into(),
-            ..Default::default()
-        });
-    }
-    model.source = source.into();
-    Ok((
-        ModelRecord {
-            id: object_id,
-            artifact: model,
-            schema: None,
-            published_at: None,
-        },
-        commit,
-    ))
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelScopePublication {
@@ -345,18 +166,18 @@ impl ModelScopePublisher {
 
     /// Publish in `SingleWriter` mode. Immutable files are committed before
     /// the final commit that replaces the protocol-level `HEAD` pointer.
-    pub async fn publish(&self, snapshot: &Snapshot) -> Result<ModelScopePublication> {
+    pub async fn publish(&self, snapshot: &FileDelta) -> Result<ModelScopePublication> {
         self.publish_with_progress(snapshot, &UploadProgress::default())
             .await
     }
 
-    pub async fn publish_with_progress<'a>(
+    pub async fn publish_with_progress(
         &self,
-        snapshot: impl Into<Publication<'a>>,
+        snapshot: &FileDelta,
         progress: &UploadProgress,
     ) -> Result<ModelScopePublication> {
-        let snapshot = snapshot.into();
-        let (snapshot_id, sequence) = snapshot.identity();
+        let snapshot_id = snapshot.head().snapshot_id.as_str();
+        let sequence = snapshot.head().sequence;
         progress.emit(UploadEvent::Preparing);
         validate_repo_id(&self.repository_id)?;
         validate_prefix(&self.prefix)?;
@@ -376,7 +197,7 @@ impl ModelScopePublisher {
                 &parent,
             )
             .await?;
-            let remote = snapshot.decode_head(&bytes).context(RegistrySnafu)?;
+            let remote = Head::decode(&bytes).context(ProtocolSnafu)?;
             let key = snapshot_key(&remote.snapshot);
             verify_file(
                 &client,
@@ -394,7 +215,7 @@ impl ModelScopePublisher {
         let (head_bytes, keys) = snapshot
             .files_since(&self.source_root, previous.as_ref())
             .await
-            .context(WriterSnafu)?;
+            .context(TransferSnafu)?;
 
         let mut pending = Vec::new();
         let mut reused = Vec::new();
@@ -498,32 +319,6 @@ impl ModelScopePublisher {
     }
 }
 
-#[async_trait]
-impl SnapshotPublisher for ModelScopePublisher {
-    type Error = Error;
-
-    fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities {
-            head_update: HeadUpdateCapability::SingleWriter,
-            atomic_multi_file_commit: false,
-            range_read: true,
-            immutable_revision: true,
-            external_blob_upload: true,
-        }
-    }
-
-    async fn publish_snapshot(&self, snapshot: &Snapshot) -> Result<PublicationReceipt> {
-        let publication = self.publish(snapshot).await?;
-        Ok(PublicationReceipt {
-            backend: "modelscope",
-            repository: publication.repository_id,
-            revision: publication.commit_id,
-            snapshot_id: publication.snapshot_id,
-            sequence: publication.sequence,
-        })
-    }
-}
-
 impl ModelScopeCheckout {
     pub fn new(
         destination: impl Into<PathBuf>,
@@ -579,12 +374,6 @@ impl ModelScopeCheckout {
             commit_id,
             prefix: self.prefix.clone(),
         })
-    }
-
-    pub async fn reader(&self) -> Result<SnapshotReader> {
-        SnapshotReader::open_store(Arc::new(self.open_store().await?))
-            .await
-            .context(RegistrySnafu)
     }
 }
 
@@ -1099,7 +888,7 @@ fn publication_file(
     expected: &FileRef,
 ) -> Result<PublicationFile> {
     let local_path = source_root.join(key);
-    ensure!(local_path.is_file(), MissingHeadSnafu { path: local_path });
+    ensure!(local_path.is_file(), MissingFileSnafu { path: local_path });
     Ok(PublicationFile {
         expected: expected.clone(),
         local_path,

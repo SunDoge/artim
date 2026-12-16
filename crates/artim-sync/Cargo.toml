@@ -6,15 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-futures-util.workspace = true
 artim-core = { path = "../artim-core" }
-artim-repository = { path = "../artim-repository" }
-artim-writer = { path = "../artim-writer" }
+async-trait.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
-
-[dev-dependencies]
-async-trait.workspace = true
+uuid.workspace = true

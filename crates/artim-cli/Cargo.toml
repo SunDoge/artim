@@ -11,17 +11,12 @@ path = "src/main.rs"
 
 [features]
 default = ["tui", "s3"]
-s3 = ["artim-core/s3"]
+s3 = ["artim/s3"]
 tui = ["dep:crossterm", "dep:plico", "dep:plico-tui", "dep:ratatui"]
 
 [dependencies]
+artim = { path = "../artim", default-features = false }
 dotenvy.workspace = true
-artim-core = { path = "../artim-core" }
-artim-writer = { path = "../artim-writer" }
-artim-huggingface = { path = "../artim-huggingface" }
-artim-modelscope = { path = "../artim-modelscope" }
-artim-repository = { path = "../artim-repository" }
-artim-sync = { path = "../artim-sync" }
 crossterm = { version = "0.29", optional = true }
 plico = { git = "https://github.com/SunDoge/plico.git", rev = "f4a0d03974ba2184ff7710360d5e0b4c705f8e72", optional = true }
 plico-tui = { git = "https://github.com/SunDoge/plico.git", rev = "f4a0d03974ba2184ff7710360d5e0b4c705f8e72", optional = true }
@@ -30,7 +25,9 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
-tempfile.workspace = true
 tokio.workspace = true
 usage-config.workspace = true
 usage-rs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

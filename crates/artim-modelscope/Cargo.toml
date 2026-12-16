@@ -11,13 +11,9 @@ tokio-util.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 artim-core = { path = "../artim-core" }
-artim-writer = { path = "../artim-writer" }
+artim-sync = { path = "../artim-sync" }
 reqwest = { workspace = true, features = ["json", "query", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
 tokio.workspace = true
-
-[dev-dependencies]
-dotenvy.workspace = true
-tempfile.workspace = true

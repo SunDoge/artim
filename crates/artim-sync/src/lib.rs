@@ -1,13 +1,11 @@
 //! Offline SQLite file records and an immutable JSONL change log.
 mod log;
-use artim_core::{
-    Algorithm, Digest, LocalStore, ObjectStore, ReadStore, blake3,
-    registry::{self, HEAD, Head, blob_key},
-    store::lock_exclusive,
-};
-use artim_repository::{FileRecord, Repository};
-use artim_writer::{UploadProgress, registry::FileDelta};
+pub mod protocol;
+pub mod store;
+mod transfer;
+use artim_core::{Algorithm, Digest, FileRecord, Repository, blake3};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use protocol::{HEAD, Head, blob_key};
 use serde::Serialize;
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{
@@ -15,19 +13,20 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
+use store::lock_exclusive;
+pub use store::{LocalStore, ObjectStore, ReadStore};
 use tempfile::{NamedTempFile, TempDir};
 use tokio::{fs, io::AsyncReadExt};
+pub use transfer::{FileDelta, UploadEvent, UploadProgress};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(transparent)]
-    Local { source: artim_repository::Error },
+    Local { source: artim_core::Error },
     #[snafu(transparent)]
-    Registry { source: registry::Error },
+    Protocol { source: protocol::Error },
     #[snafu(transparent)]
-    Store { source: artim_core::store::Error },
-    #[snafu(transparent)]
-    Writer { source: artim_writer::Error },
+    Store { source: store::Error },
     #[snafu(display("{operation} {}: {source}",path.display()))]
     Io {
         operation: &'static str,
@@ -82,7 +81,10 @@ pub enum Download<'a> {
 
 impl Sync {
     pub async fn open(root: &Path, identity: &str) -> Result<Self> {
-        let repo = Repository::open(root)?;
+        Self::from_repository(Repository::open(root)?, identity).await
+    }
+
+    pub async fn from_repository(repo: Repository, identity: &str) -> Result<Self> {
         let path = repo
             .root()
             .join(".artim-sync")
@@ -155,19 +157,17 @@ impl Sync {
             }
             delta.files.insert(
                 blob_key(&hash),
-                registry::FileRef {
+                protocol::FileRef {
                     digest: hash,
                     size: row.size as u64,
                 },
             );
             added += 1;
         }
-        let raw = serde_json::to_vec(&delta.head).context(JsonSnafu { key: HEAD })?;
         Ok(Push {
             sync: self,
             work,
             delta,
-            raw,
             added,
             count: rows.len(),
         })
@@ -177,7 +177,7 @@ impl Sync {
     /// made while the network requests were running.
     pub async fn pull(mut self, source: &dyn ReadStore, mode: Download<'_>) -> Result<Report> {
         let raw = source.get(HEAD).await?;
-        let snapshot = Head::decode_log(&raw)?;
+        let snapshot = Head::decode(&raw)?;
         let mut view = log::View::local(&self.cache).await?;
         let current = self.repo.list()?;
         let clean = view.matches(&current);
@@ -259,7 +259,6 @@ pub struct Push {
     work: TempDir,
     sync: Sync,
     delta: FileDelta,
-    raw: Vec<u8>,
     added: usize,
     count: usize,
 }
@@ -294,8 +293,8 @@ impl Push {
                 .cache
                 .get_versioned(HEAD)
                 .await?
-                .is_some_and(|(b, _)| b == self.raw)
-            && target.get(HEAD).await? == self.raw
+                .is_some_and(|(b, _)| b == self.delta.raw)
+            && target.get(HEAD).await? == self.delta.raw
         {
             return self.confirm().await;
         }
@@ -303,7 +302,7 @@ impl Push {
         self.confirm().await
     }
     fn revision_key(&self) -> String {
-        format!("revisions/{}", blake3(&self.raw))
+        format!("revisions/{}", blake3(&self.delta.raw))
     }
 
     /// A previously verified Hub commit for these exact HEAD bytes.
@@ -328,7 +327,7 @@ impl Push {
 
     /// Call after the remote publisher has successfully committed HEAD.
     pub async fn confirm(self) -> Result<Report> {
-        self.sync.cache.put_mutable(HEAD, &self.raw).await?;
+        self.sync.cache.put_mutable(HEAD, &self.delta.raw).await?;
         Ok(Report {
             snapshot_id: self.delta.head.snapshot_id,
             sequence: self.delta.head.sequence,

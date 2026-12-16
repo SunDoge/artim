@@ -1,7 +1,7 @@
 //! Format 4. Each manifest is an ordered list of immutable change segments.
 //! A fresh checkout needs only the latest manifest. A warm one reuses its prefix.
 use super::*;
-use artim_core::registry::{FileRef, MAX_SEGMENT_BYTES, load_verified, snapshot_key};
+use crate::protocol::{FileRef, MAX_SEGMENT_BYTES, load_verified, snapshot_key};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -65,7 +65,7 @@ impl View {
     pub async fn local(cache: &LocalStore) -> Result<Self> {
         let mut view = Self::default();
         if let Some((raw, _)) = cache.get_versioned(HEAD).await? {
-            view.advance(cache, cache, Head::decode_log(&raw)?).await?;
+            view.advance(cache, cache, Head::decode(&raw)?).await?;
         }
         Ok(view)
     }
@@ -156,11 +156,7 @@ impl View {
             self.segments
                 .push(stage(cache, out, &mut files, &buf, segment_key).await?);
         } else if let Some(head) = &self.head {
-            return Ok(FileDelta {
-                head: head.clone(),
-                base: self.head,
-                files,
-            });
+            return FileDelta::new(head.clone(), self.head, files);
         }
         let sequence = self
             .head
@@ -174,11 +170,7 @@ impl View {
         };
         let bytes = serde_json::to_vec(&snapshot).context(JsonSnafu { key: "snapshot" })?;
         let reference = stage(cache, out, &mut files, &bytes, snapshot_key).await?;
-        Ok(FileDelta {
-            head: Head::file_log(sequence, reference),
-            base: self.head,
-            files,
-        })
+        FileDelta::new(Head::new(sequence, reference), self.head, files)
     }
 }
 

@@ -1,4 +1,4 @@
-use artim_writer::{UploadEvent, UploadProgress};
+use artim::{UploadEvent, UploadProgress};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use snafu::{ResultExt, Snafu, ensure};
@@ -26,7 +26,21 @@ struct App {
 
 #[derive(Debug, Subcommands)]
 enum Command {
-    Local(local::Options),
+    Push(sync::Push),
+    Pull(sync::Pull),
+    Init(local::Init),
+    Add(local::Add),
+    List(local::List),
+    /// Show a file record and its digests
+    Inspect(local::Id),
+    Get(local::Get),
+    Update(local::Update),
+    /// Delete a file record and leave its bytes for GC
+    Remove(local::Id),
+    /// Check stored bytes against both digests and size
+    Verify(local::Id),
+    Sql(local::Query),
+    Gc(local::Gc),
     #[cfg(feature = "tui")]
     Tui(tui::Options),
     Schema(SchemaCommand),
@@ -90,7 +104,7 @@ enum Error {
     #[snafu(transparent)]
     Local { source: local::Error },
     #[snafu(transparent)]
-    Repository { source: artim_repository::Error },
+    Repository { source: artim::RepositoryError },
     #[snafu(display("failed to resolve Artim configuration"))]
     ConfigLayer {
         source: usage_rs::config::LayerError,
@@ -108,13 +122,6 @@ enum Error {
     Completion { source: usage_rs::completion::Error },
     #[snafu(display("could not determine the current directory"))]
     CurrentDirectory { source: std::io::Error },
-    #[cfg(feature = "s3")]
-    #[snafu(display("S3 configuration failed: {source}"))]
-    S3 { source: artim_core::s3::Error },
-    #[snafu(display("Hugging Face operation failed: {source}"))]
-    HuggingFace { source: artim_huggingface::Error },
-    #[snafu(display("ModelScope operation failed: {source}"))]
-    ModelScope { source: artim_modelscope::Error },
     #[snafu(display("failed to encode or decode JSON document: {source}"))]
     Document { source: serde_json::Error },
     #[snafu(display("command requires a local registry directory, got {url:?}"))]
@@ -162,18 +169,19 @@ async fn entrypoint() -> Result<(), Error> {
         ensure!(!url.contains("://"), RemoteWriteRegistrySnafu { url });
     }
     match app.command {
-        Command::Local(options) => local::run(options, root, &settings).await,
+        Command::Push(args) => sync::push(root, args, &settings).await,
+        Command::Pull(args) => sync::pull(root, args, &settings).await,
         #[cfg(feature = "tui")]
         Command::Tui(_) => {
             tui::ensure_terminal()?;
-            let files = artim_repository::Repository::open(root)?.list()?;
+            let files = artim::Repository::open(root)?.list()?;
             Ok(tui::run(root.display().to_string(), files)?)
         }
         Command::Schema(args) => {
             let mut bytes = match args.kind {
                 SchemaKind::Config => serde_json::to_vec_pretty(&schemars::schema_for!(Settings)),
                 SchemaKind::Db => {
-                    serde_json::to_vec_pretty(&artim_repository::Repository::open(root)?.schema()?)
+                    serde_json::to_vec_pretty(&artim::Repository::open(root)?.schema()?)
                 }
             }
             .context(DocumentSnafu)?;
@@ -181,6 +189,7 @@ async fn entrypoint() -> Result<(), Error> {
             write_schema(&bytes, args.output.as_deref()).await
         }
         Command::Skills(_) | Command::Completion(_) => unreachable!(),
+        command => Ok(local::run(command, root)?),
     }
 }
 

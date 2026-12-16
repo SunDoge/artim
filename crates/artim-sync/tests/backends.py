@@ -182,7 +182,7 @@ def test_remote(remote, server, root):
     def run(repo, *args, data=None):
         return (
             subprocess.check_output(
-                [CLI, "--registry", root / repo, "local", *args],
+                [CLI, "--registry", root / repo, *args],
                 input=data,
                 env=env,
                 cwd=root,
@@ -262,7 +262,7 @@ def test_remote(remote, server, root):
             value for key, value in server.files.items() if key.endswith("/HEAD")
         )
         with subprocess.Popen(
-            [CLI, "--registry", root / "a", "local", "push", remote], env=env, cwd=root
+            [CLI, "--registry", root / "a", "push", remote], env=env, cwd=root
         ) as proc:
             try:
                 assert server.interrupted.wait(30)

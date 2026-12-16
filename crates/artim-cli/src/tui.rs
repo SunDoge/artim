@@ -1,4 +1,4 @@
-use artim_repository::FileRecord;
+use artim::FileRecord;
 use crossterm::event::{self, Event};
 use plico::{KeyEvent, KeyPhase, Modifiers, prelude::*};
 use plico_tui::{TerminalUi, Widgets, crossterm::key_event};

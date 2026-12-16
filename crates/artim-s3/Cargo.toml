@@ -1,0 +1,22 @@
+[package]
+name = "artim-s3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+artim-core = { path = "../artim-core" }
+artim-sync = { path = "../artim-sync" }
+async-trait.workspace = true
+futures-util.workspace = true
+object_store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
+tempfile.workspace = true
