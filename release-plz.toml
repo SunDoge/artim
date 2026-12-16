@@ -18,11 +18,8 @@ git_release_generate_notes = true
 changelog_path = "CHANGELOG.md"
 changelog_include = [
     "artim-core",
-    "artim-ffi",
     "artim-huggingface",
     "artim-modelscope",
-    "artim-reader",
-    "artim-repository",
+    "artim-s3",
     "artim-sync",
-    "artim-writer",
 ]

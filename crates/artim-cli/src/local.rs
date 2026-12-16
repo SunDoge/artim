@@ -1,48 +1,23 @@
 //! Manage local files. Only explicit push and pull commands contact a remote.
-use artim_repository::{Metadata, Repository};
+use super::Command;
+use artim_core::{Metadata, Repository};
 use snafu::{ResultExt, Snafu};
 use std::{
     fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
-use usage_rs::{Args, Subcommands};
-
-/// Manage local files, query metadata and sync with remote storage
-#[derive(Debug, Args)]
-pub struct Options {
-    #[usage(subcommand)]
-    command: Action,
-}
-
-#[derive(Debug, Subcommands)]
-enum Action {
-    Push(super::sync::Push),
-    Pull(super::sync::Pull),
-    Init(Init),
-    Add(Add),
-    List(List),
-    /// Show a file record and its digests
-    Inspect(Id),
-    Get(Get),
-    Update(Update),
-    /// Delete a file record and leave its bytes for GC
-    Remove(Id),
-    /// Check stored bytes against both digests and size
-    Verify(Id),
-    Sql(Query),
-    Gc(Gc),
-}
+use usage_rs::Args;
 
 /// Create an offline repository at PATH or --registry
 #[derive(Debug, Args)]
-struct Init {
+pub(super) struct Init {
     path: Option<PathBuf>,
 }
 
 /// Import a file or read standard input with -
 #[derive(Debug, Args)]
-struct Add {
+pub(super) struct Add {
     file: PathBuf,
     /// Optional display name
     #[usage(long)]
@@ -56,13 +31,13 @@ struct Add {
 
 /// List IDs, byte sizes and metadata
 #[derive(Debug, Args)]
-struct List {
+pub(super) struct List {
     #[usage(long)]
     json: bool,
 }
 
 #[derive(Debug, Args)]
-struct Id {
+pub(super) struct Id {
     id: String,
     #[usage(long)]
     json: bool,
@@ -70,7 +45,7 @@ struct Id {
 
 /// Verify both hashes and copy to a new file
 #[derive(Debug, Args)]
-struct Get {
+pub(super) struct Get {
     id: String,
     output: PathBuf,
     #[usage(long)]
@@ -79,7 +54,7 @@ struct Get {
 
 /// Replace bytes or edit metadata, preserving the ID
 #[derive(Debug, Args)]
-struct Update {
+pub(super) struct Update {
     id: String,
     /// Replacement file or - for stdin
     #[usage(long)]
@@ -96,7 +71,7 @@ struct Update {
 
 /// Query the local file_index view with a read-only SELECT
 #[derive(Debug, Args)]
-struct Query {
+pub(super) struct Query {
     query: String,
     #[usage(long)]
     json: bool,
@@ -104,7 +79,7 @@ struct Query {
 
 /// Reclaim unreferenced local blobs
 #[derive(Debug, Args)]
-struct Gc {
+pub(super) struct Gc {
     #[usage(long)]
     dry_run: bool,
     #[usage(long)]
@@ -114,7 +89,7 @@ struct Gc {
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(transparent)]
-    Repository { source: artim_repository::Error },
+    Repository { source: artim_core::Error },
     #[snafu(display("open input {}: {source}",path.display()))]
     Input { path: PathBuf, source: io::Error },
     #[snafu(display("--metadata expects a JSON object: {source}"))]
@@ -135,28 +110,16 @@ fn metadata(value: Option<String>) -> Result<Metadata, Error> {
     serde_json::from_str(value.as_deref().unwrap_or("{}")).context(MetadataSnafu)
 }
 
-pub async fn run(
-    options: Options,
-    root: &Path,
-    settings: &super::Settings,
-) -> Result<(), super::Error> {
-    match options.command {
-        Action::Push(args) => super::sync::push(root, args, settings).await,
-        Action::Pull(args) => super::sync::pull(root, args, settings).await,
-        _ => Ok(offline(options, root)?),
-    }
-}
-fn offline(options: Options, root: &Path) -> Result<(), Error> {
+pub(super) fn run(command: Command, root: &Path) -> Result<(), Error> {
     let mut out = io::stdout().lock();
-    if let Action::Init(args) = options.command {
+    if let Command::Init(args) = command {
         let path = args.path.as_deref().unwrap_or(root);
         Repository::init(path)?;
         return writeln!(out, "initialized {}", path.display()).context(OutputSnafu);
     }
     let mut repo = Repository::open(root)?;
-    let (record, json) = match options.command {
-        Action::Init(_) | Action::Push(_) | Action::Pull(_) => unreachable!(),
-        Action::Add(args) => (
+    let (record, json) = match command {
+        Command::Add(args) => (
             repo.add(
                 input(&args.file)?,
                 args.name.as_deref(),
@@ -164,7 +127,7 @@ fn offline(options: Options, root: &Path) -> Result<(), Error> {
             )?,
             args.json,
         ),
-        Action::Update(args) => {
+        Command::Update(args) => {
             let mut file = args.file.as_deref().map(input).transpose()?;
             (
                 repo.update(
@@ -176,7 +139,7 @@ fn offline(options: Options, root: &Path) -> Result<(), Error> {
                 args.json,
             )
         }
-        Action::Inspect(args) => {
+        Command::Inspect(args) => {
             let record = repo.get(&args.id)?;
             if !args.json {
                 return writeln!(
@@ -188,10 +151,10 @@ fn offline(options: Options, root: &Path) -> Result<(), Error> {
             }
             (record, true)
         }
-        Action::Get(args) => (repo.export(&args.id, args.output)?, args.json),
-        Action::Verify(args) => (repo.verify(&args.id)?, args.json),
-        Action::Remove(args) => (repo.remove(&args.id)?, args.json),
-        Action::List(args) => {
+        Command::Get(args) => (repo.export(&args.id, args.output)?, args.json),
+        Command::Verify(args) => (repo.verify(&args.id)?, args.json),
+        Command::Remove(args) => (repo.remove(&args.id)?, args.json),
+        Command::List(args) => {
             let records = repo.list()?;
             if args.json {
                 return json_line(&mut out, &records);
@@ -214,7 +177,7 @@ fn offline(options: Options, root: &Path) -> Result<(), Error> {
             }
             return Ok(());
         }
-        Action::Sql(args) => {
+        Command::Sql(args) => {
             let result = repo.query(&args.query)?;
             if args.json {
                 return json_line(&mut out, &result);
@@ -233,7 +196,7 @@ fn offline(options: Options, root: &Path) -> Result<(), Error> {
             }
             return Ok(());
         }
-        Action::Gc(args) => {
+        Command::Gc(args) => {
             let report = repo.gc(args.dry_run)?;
             if args.json {
                 return json_line(&mut out, &report);
@@ -251,6 +214,14 @@ fn offline(options: Options, root: &Path) -> Result<(), Error> {
             )
             .context(OutputSnafu);
         }
+        Command::Init(_)
+        | Command::Push(_)
+        | Command::Pull(_)
+        | Command::Skills(_)
+        | Command::Schema(_)
+        | Command::Completion(_) => unreachable!(),
+        #[cfg(feature = "tui")]
+        Command::Tui(_) => unreachable!(),
     };
     if json {
         json_line(&mut out, &record)

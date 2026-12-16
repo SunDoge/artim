@@ -61,11 +61,11 @@ fn shell_completion_generates_a_script_and_answers_its_requests() {
     let script = command(&["completion", "fish"]);
     assert!(script.contains("artim' __complete_word__ --shell fish"));
 
-    let candidates = command(&["__complete_word__", "--shell", "fish", "--line", "artim lo"]);
+    let candidates = command(&["__complete_word__", "--shell", "fish", "--line", "artim li"]);
     assert!(
         candidates
             .lines()
-            .any(|line| line.split('\t').next() == Some("local"))
+            .any(|line| line.split('\t').next() == Some("list"))
     );
 }
 
@@ -84,12 +84,12 @@ fn cli_loads_registry_from_project_config() {
     let output = Command::new(env!("CARGO_BIN_EXE_artim"))
         .current_dir(directory.path())
         .env_remove("ARTIM_REGISTRY")
-        .args(["local", "init"])
+        .args(["init"])
         .output()
         .unwrap();
     assert!(
         output.status.success(),
-        "artim local init failed: {}",
+        "artim init failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(registry.join("index.sqlite").is_file());
@@ -103,34 +103,27 @@ fn local_files_survive_processes_without_publish() {
     let output = tmp.path().join("output");
     std::fs::write(&input, b"first").unwrap();
     let src = input.to_str().unwrap();
-    success(&root, &["local", "init"]);
+    success(&root, &["init"]);
     let id = success(
         &root,
-        &[
-            "local",
-            "add",
-            src,
-            "--metadata",
-            r#"{"kind":"model","width":960}"#,
-        ],
+        &["add", src, "--metadata", r#"{"kind":"model","width":960}"#],
     );
     let id = id.trim();
     let json = |args: &[&str]| -> serde_json::Value {
         serde_json::from_str(&success(&root, args)).unwrap()
     };
-    let first = json(&["local", "inspect", id, "--json"]);
+    let first = json(&["inspect", id, "--json"]);
     assert_eq!(first["name"], serde_json::Value::Null);
     assert_eq!(first["size"], 5);
     assert_eq!(first["blake3"], artim_core::blake3(b"first").to_string());
     assert_eq!(first["sha256"], artim_core::sha256(b"first").to_string());
     assert!(
-        !artim(&root, &["local", "update", id, "--metadata", "[]"])
+        !artim(&root, &["update", id, "--metadata", "[]"])
             .status
             .success()
     );
     std::fs::write(&input, b"second").unwrap();
     let updated = json(&[
-        "local",
         "update",
         id,
         "--file",
@@ -148,23 +141,22 @@ fn local_files_survive_processes_without_publish() {
     );
     assert_eq!(updated["name"], "model.onnx");
     assert_eq!(updated["sha256"], artim_core::sha256(b"second").to_string());
-    assert_eq!(json(&["local", "list", "--json"])[0], updated);
-    assert_eq!(json(&["local", "verify", id, "--json"]), updated);
+    assert_eq!(json(&["list", "--json"])[0], updated);
+    assert_eq!(json(&["verify", id, "--json"]), updated);
     assert_eq!(
         json(&[
-            "local",
             "sql",
             "SELECT id FROM file_index WHERE metadata ->> 'width' = 640",
             "--json"
         ])["rows"],
         serde_json::json!([[id]])
     );
-    success(&root, &["local", "get", id, output.to_str().unwrap()]);
+    success(&root, &["get", id, output.to_str().unwrap()]);
     assert_eq!(std::fs::read(output).unwrap(), b"second");
-    success(&root, &["local", "remove", id]);
-    assert_eq!(json(&["local", "list", "--json"]), serde_json::json!([]));
-    assert_eq!(json(&["local", "gc", "--dry-run", "--json"])["blobs"], 2);
-    assert_eq!(json(&["local", "gc", "--json"])["bytes"], 11);
+    success(&root, &["remove", id]);
+    assert_eq!(json(&["list", "--json"]), serde_json::json!([]));
+    assert_eq!(json(&["gc", "--dry-run", "--json"])["blobs"], 2);
+    assert_eq!(json(&["gc", "--json"])["bytes"], 11);
     assert!(!root.join("HEAD").exists());
     assert!(!root.join("staging").exists());
 }
@@ -173,6 +165,7 @@ fn local_files_survive_processes_without_publish() {
 fn removed_commands_are_not_available() {
     let tmp = tempfile::tempdir().unwrap();
     for cmd in [
+        "local",
         "models",
         "groups",
         "plan",
@@ -186,22 +179,14 @@ fn removed_commands_are_not_available() {
         "sync-ms",
         "compact",
         "status",
-        "init",
-        "add",
-        "remove",
-        "pull",
-        "sql",
-        "gc",
-        "inspect",
-        "list",
     ] {
         let result = artim(tmp.path(), &[cmd, "--help"]);
         assert!(!result.status.success(), "unexpected command {cmd}");
     }
     assert!(!artim(tmp.path(), &["schema", "manifest"]).status.success());
-    assert!(!artim(tmp.path(), &["local", "init"]).stdout.is_empty());
+    assert!(!artim(tmp.path(), &["init"]).stdout.is_empty());
     assert!(
-        !artim(tmp.path(), &["local", "sql", "DELETE FROM files"])
+        !artim(tmp.path(), &["sql", "DELETE FROM files"])
             .status
             .success()
     );
@@ -211,7 +196,7 @@ fn removed_commands_are_not_available() {
 fn exports_local_schemas() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    success(root, &["local", "init"]);
+    success(root, &["init"]);
     let db: serde_json::Value = serde_json::from_str(&success(root, &["schema", "db"])).unwrap();
     assert_eq!(db["version"], 1);
     assert_eq!(db["tables"]["file_index"]["kind"], "view");
@@ -235,32 +220,64 @@ fn exports_local_schemas() {
     assert!(config["properties"].get("registry_url").is_none());
 }
 
+#[test]
+fn syncs_directory() {
+    let remote = tempfile::tempdir().unwrap();
+    sync_files(&format!("file://{}", remote.path().display()));
+}
+
 #[cfg(feature = "s3")]
 #[test]
-#[ignore = "requires explicit ARTIM_TEST_S3_TARGET and writes to a unique child prefix"]
-fn syncs_s3_file_log() {
+#[ignore = "writes to a unique child prefix in ARTIM_TEST_S3_TARGET"]
+fn syncs_s3() {
+    sync_files(&std::env::var("ARTIM_TEST_S3_TARGET").unwrap());
+}
+
+#[test]
+#[ignore = "writes to a unique child prefix in ARTIM_HF_REPO"]
+fn syncs_hf() {
+    sync_files(&format!("hf://{}", std::env::var("ARTIM_HF_REPO").unwrap()));
+}
+
+#[test]
+#[ignore = "writes to a unique child prefix in ARTIM_MODELSCOPE_REPO"]
+fn syncs_ms() {
+    sync_files(&format!(
+        "ms://{}",
+        std::env::var("ARTIM_MODELSCOPE_REPO").unwrap()
+    ));
+}
+
+fn sync_files(remote: &str) {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a");
     let b = dir.path().join("b");
     let input = dir.path().join("file");
-    let target = format!(
-        "{}/{}",
-        std::env::var("ARTIM_TEST_S3_TARGET")
+    let prefix = format!(
+        "artim-test-{}",
+        dir.path()
+            .file_name()
             .unwrap()
-            .trim_end_matches('/'),
-        dir.path().file_name().unwrap().to_string_lossy()
+            .to_string_lossy()
+            .trim_start_matches('.')
     );
-    std::fs::write(&input, b"example").unwrap();
-    success(&a, &["local", "init"]);
-    let id = success(&a, &["local", "add", input.to_str().unwrap()]);
-    success(&a, &["local", "push", &target]);
-    success(&b, &["local", "pull", &target, "--metadata-only"]);
-    success(&a, &["local", "update", id.trim(), "--name", "renamed"]);
-    success(&a, &["local", "push", &target]);
-    success(&b, &["local", "pull", &target]);
-    success(&b, &["local", "verify", id.trim()]);
+    let path = format!("{}/{prefix}", remote.trim_end_matches('/'));
+    let target: &[&str] = if remote.starts_with("hf://") || remote.starts_with("ms://") {
+        &[remote, "--prefix", &prefix]
+    } else {
+        &[&path]
+    };
+    std::fs::write(&input, vec![7; 128 * 1024]).unwrap();
+    success(&a, &["init"]);
+    let id = success(&a, &["add", input.to_str().unwrap()]);
+    success(&a, &[&["push"][..], target].concat());
+    success(&b, &[&["pull"][..], target, &["--metadata-only"]].concat());
+    success(&a, &["update", id.trim(), "--name", "renamed"]);
+    success(&a, &[&["push"][..], target].concat());
+    success(&b, &[&["pull"][..], target].concat());
+    success(&b, &["verify", id.trim()]);
     assert_eq!(
-        success(&a, &["local", "list", "--json"]),
-        success(&b, &["local", "list", "--json"])
+        success(&a, &["list", "--json"]),
+        success(&b, &["list", "--json"])
     );
 }

@@ -1,8 +1,5 @@
-use crate::{
-    Algorithm, blake3,
-    digest::Hasher,
-    registry::{FileRef, blob_key},
-};
+use crate::protocol::FileRef;
+use artim_core::{Algorithm, blake3, digest::Hasher};
 use async_trait::async_trait;
 use snafu::{ResultExt, Snafu, ensure};
 use std::{
@@ -14,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub type ByteReader<'a> = dyn AsyncRead + Unpin + Send + 'a;
 
-/// A lock shared by publication, compaction, and garbage collection.
+/// Serializes publication to a sync destination.
 pub enum MutationLock {
     Local(std::fs::File),
     Conditional(ObjectVersion),
@@ -54,7 +51,7 @@ async fn copy_hashed(
 
 #[derive(Debug, Snafu)]
 pub enum Error {
-    #[snafu(display("found local index at {}. Use artim local or choose a separate registry directory",path.display()))]
+    #[snafu(display("found local index at {}. Choose a separate registry directory",path.display()))]
     LocalIndex { path: PathBuf },
     #[snafu(display("I/O error while {operation} {}", path.display()))]
     Io {
@@ -155,25 +152,6 @@ pub trait ReadStore: Send + Sync + 'static {
     }
 }
 
-/// Metadata for a stored object returned by [`GcStore::list_prefix`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoredObject {
-    pub key: String,
-    pub size: u64,
-    pub modified_at: Option<jiff::Timestamp>,
-}
-
-/// Optional garbage-collection operations supported by enumerable object stores.
-#[async_trait]
-pub trait GcStore: ObjectStore {
-    /// The local root, if the backend also holds staged writer records.
-    fn local_root(&self) -> Option<&Path> {
-        None
-    }
-    async fn list_prefix(&self, prefix: &str) -> Result<Vec<StoredObject>, Error>;
-    async fn delete(&self, key: &str) -> Result<(), Error>;
-}
-
 #[async_trait]
 pub trait ObjectStore: ReadStore {
     async fn put_immutable(&self, key: &str, bytes: &[u8]) -> Result<(), Error>;
@@ -194,7 +172,7 @@ pub trait ObjectStore: ReadStore {
     }
 
     /// The conditional lock has no expiry. Expiry would permit an expired
-    /// owner to resume deleting while a new owner publishes.
+    /// owner to resume writing while a new owner publishes.
     async fn lock_mutations(&self) -> Result<MutationLock, Error> {
         // Only a process holding the same local advisory lock may resume.
         // Never steal a lock based on elapsed time.
@@ -306,40 +284,6 @@ impl LocalStore {
             LocalIndexSnafu { path }
         );
         Ok(())
-    }
-
-    pub async fn import_blob(
-        &self,
-        reader: &mut ByteReader<'_>,
-        expected: Option<&FileRef>,
-    ) -> Result<FileRef, Error> {
-        let limit = expected.map_or(u64::MAX, |reference| reference.size.saturating_add(1));
-        let mut bounded = reader.take(limit);
-        let (temp, reference) = self
-            .spool("blobs/.import", &mut bounded, Algorithm::Blake3)
-            .await?;
-        if let Some(expected) = expected {
-            let actual = if expected.digest.algorithm() == Algorithm::Blake3 {
-                reference.clone()
-            } else {
-                let mut file = open_file(temp.as_ref()).await?;
-                hash_reader(&mut file, expected.digest.algorithm())
-                    .await
-                    .context(IoSnafu {
-                        operation: "verifying imported blob",
-                        path: &*temp,
-                    })?
-            };
-            ensure!(
-                &actual == expected,
-                IntegritySnafu {
-                    key: format!("import of {}", expected.digest.tagged()),
-                }
-            );
-        }
-        self.install_spooled(&blob_key(&reference.digest), temp, &reference)
-            .await?;
-        Ok(reference)
     }
 
     async fn spool(
@@ -483,7 +427,7 @@ impl ReadStore for LocalStore {
 impl ObjectStore for LocalStore {
     async fn lock_mutations(&self) -> Result<MutationLock, Error> {
         self.check_registry_root().await?;
-        lock_exclusive(self.root.join("staging").join(".publish.lock"))
+        lock_exclusive(self.root.join(".publish.lock"))
             .await
             .map(MutationLock::Local)
     }
@@ -565,76 +509,8 @@ fn cas_lock_path(path: &Path, root: &Path) -> PathBuf {
     parent.join(format!(".{name}.lock"))
 }
 
-#[async_trait]
-impl GcStore for LocalStore {
-    fn local_root(&self) -> Option<&Path> {
-        Some(&self.root)
-    }
-
-    async fn list_prefix(&self, prefix: &str) -> Result<Vec<StoredObject>, Error> {
-        let base = self.path(prefix);
-        match tokio::fs::metadata(&base).await {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Ok(Vec::new()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(source) => {
-                return Err(Error::Io {
-                    operation: "listing directory",
-                    path: base,
-                    source,
-                });
-            }
-        }
-        let mut stack = vec![base];
-        let mut objects = Vec::new();
-        while let Some(dir) = stack.pop() {
-            let mut entries = tokio::fs::read_dir(&dir).await.context(IoSnafu {
-                operation: "reading directory",
-                path: &dir,
-            })?;
-            while let Some(entry) = entries.next_entry().await.context(IoSnafu {
-                operation: "iterating directory",
-                path: &dir,
-            })? {
-                let name = entry.file_name();
-                if name.to_string_lossy().starts_with('.') {
-                    continue;
-                }
-                let path = entry.path();
-                let meta = tokio::fs::symlink_metadata(&path).await.context(IoSnafu {
-                    operation: "reading metadata",
-                    path: &path,
-                })?;
-                if meta.is_dir() {
-                    stack.push(path);
-                } else if meta.is_file() {
-                    let relative = path.strip_prefix(&self.root).map_err(|_| Error::Io {
-                        source: io::Error::other("listed path escaped store root"),
-                        operation: "normalizing key",
-                        path: path.clone(),
-                    })?;
-                    let key = relative
-                        .components()
-                        .map(|component| component.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    let modified_at = meta
-                        .modified()
-                        .ok()
-                        .and_then(|time| jiff::Timestamp::try_from(time).ok());
-                    objects.push(StoredObject {
-                        key,
-                        size: meta.len(),
-                        modified_at,
-                    });
-                }
-            }
-        }
-        objects.sort_by(|left, right| left.key.cmp(&right.key));
-        Ok(objects)
-    }
-
-    async fn delete(&self, key: &str) -> Result<(), Error> {
+impl LocalStore {
+    pub async fn delete(&self, key: &str) -> Result<(), Error> {
         let path = self.path(key);
         match tokio::fs::remove_file(&path).await {
             Ok(()) => Ok(()),

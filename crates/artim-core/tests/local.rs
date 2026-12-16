@@ -1,4 +1,4 @@
-use artim_repository::{Error, Metadata, Repository};
+use artim_core::{Error, Metadata, Repository};
 use rusqlite::Connection;
 use serde_json::json;
 use std::{

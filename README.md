@@ -35,12 +35,12 @@ cargo install --locked --path crates/artim-cli
 
 ```bash
 export ARTIM_REGISTRY=./repo
-artim local init
+artim init
 printf 'example' > input.bin
-id=$(artim local add input.bin --metadata '{"step":10}')
-artim local sql "SELECT id, size FROM file_index WHERE metadata ->> 'step' >= 10"
-artim local get "$id" restored.bin
-artim local push "file://$PWD/remote"
+id=$(artim add input.bin --metadata '{"step":10}')
+artim sql "SELECT id, size FROM file_index WHERE metadata ->> 'step' >= 10"
+artim get "$id" restored.bin
+artim push "file://$PWD/remote"
 ```
 
 ## Documentation
@@ -48,8 +48,6 @@ artim local push "file://$PWD/remote"
 - [Manage local files with SQLite and BLAKE3](docs/local.md)
 - [Sync local repositories with HF, ModelScope and S3](docs/sync.md)
 - [CLI queries, downloads, and agent skill](docs/cli.md)
-- [Legacy catalog SDK and C ABI](docs/sdk.md)
-- [Legacy catalog storage format](docs/storage-format.md)
 - [Testing and releases](docs/testing.md)
 
 [Apache-2.0](LICENSE)

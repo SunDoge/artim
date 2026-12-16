@@ -6,7 +6,7 @@ description: Manage files and JSON metadata with Artim, query the local SQLite i
 # Artim
 
 Set `ARTIM_REGISTRY` to a local directory or use `artim --registry PATH`.
-Use the remote URL as the argument to `local pull` or `local push`.
+Use the remote URL as the argument to `pull` or `push`.
 Use `--json` for structured command results.
 
 ## Find and retrieve files
@@ -16,30 +16,30 @@ conflicts with local edits. For an existing offline repository, start with
 the schema or listing.
 
 ```sh
-artim local pull "$remote" --metadata-only --json
+artim pull "$remote" --metadata-only --json
 artim schema db
-artim local list --json
-artim local sql "SELECT id, size FROM file_index WHERE metadata ->> 'format' = 'onnx'" --json
+artim list --json
+artim sql "SELECT id, size FROM file_index WHERE metadata ->> 'format' = 'onnx'" --json
 ```
 
 Select the exact ID from the results. Fetch a missing body by ID and
 export it to a new path. Both pull modes refresh the whole index.
 
 ```sh
-artim local pull "$remote" --id "$id" --json
-artim local inspect "$id" --json
-artim local get "$id" "$output" --json
+artim pull "$remote" --id "$id" --json
+artim inspect "$id" --json
+artim get "$id" "$output" --json
 ```
 
 ## Change and synchronize files
 
-Initialize a new offline repository with `artim local init`. Changes take
-effect immediately in SQLite. Use `local push` to publish them when requested.
+Initialize a new offline repository with `artim init`. Changes take
+effect immediately in SQLite. Use `push` to publish them when requested.
 
 ```sh
-artim local add "$input" --metadata '{"step":10}' --json
-artim local update "$id" --metadata '{"step":20}' --json
-artim local push "$remote" --json
+artim add "$input" --metadata '{"step":10}' --json
+artim update "$id" --metadata '{"step":20}' --json
+artim push "$remote" --json
 ```
 
 Keep credentials in the environment. Retry an interrupted push with the

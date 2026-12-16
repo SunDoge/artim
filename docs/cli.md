@@ -12,27 +12,27 @@ registry = "./repo"
 
 | Command | Purpose |
 | --- | --- |
-| `artim local init [PATH]` | Create a repository |
-| `artim local add FILE --metadata '{"step":10}'` | Import bytes and print a new file ID |
-| `artim local list` | List files, sizes, names and metadata |
-| `artim local inspect ID` | Inspect one record |
-| `artim local update ID --name NAME --file FILE` | Change the name or content while preserving the ID |
-| `artim local update ID --metadata '{"step":20}'` | Apply a JSON Merge Patch |
-| `artim local verify ID` | Verify size, SHA-256 and BLAKE3 |
-| `artim local get ID OUTPUT` | Export a verified file |
-| `artim local remove ID` | Delete a logical record |
-| `artim local gc --dry-run` | Preview unreferenced local blobs |
-| `artim local gc` | Reclaim unreferenced local blobs |
-| `artim local sql "SELECT * FROM file_index LIMIT 20"` | Run a single read-only SQLite query |
-| `artim local push REMOTE` | Publish pending file changes |
-| `artim local pull REMOTE [--metadata-only \| --id ID]` | Synchronize the index and selected content |
+| `artim init [PATH]` | Create a repository |
+| `artim add FILE --metadata '{"step":10}'` | Import bytes and print a new file ID |
+| `artim list` | List files, sizes, names and metadata |
+| `artim inspect ID` | Inspect one record |
+| `artim update ID --name NAME --file FILE` | Change the name or content while preserving the ID |
+| `artim update ID --metadata '{"step":20}'` | Apply a JSON Merge Patch |
+| `artim verify ID` | Verify size, SHA-256 and BLAKE3 |
+| `artim get ID OUTPUT` | Export a verified file |
+| `artim remove ID` | Delete a logical record |
+| `artim gc --dry-run` | Preview unreferenced local blobs |
+| `artim gc` | Reclaim unreferenced local blobs |
+| `artim sql "SELECT * FROM file_index LIMIT 20"` | Run a single read-only SQLite query |
+| `artim push REMOTE` | Publish pending file changes |
+| `artim pull REMOTE [--metadata-only \| --id ID]` | Synchronize the index and selected content |
 | `artim tui` | Browse local files and details with arrows and Tab, quit with q |
 | `artim schema db` | Export the local tables, views and column declarations as JSON |
 | `artim schema config` | Generate JSON Schema for the configuration file |
 | `artim skills` | Print the embedded agent skill |
 | `artim completion zsh --install` | Install shell completions |
 
-All `local` commands except `init` support `--json`. SQL returns `columns`
+File commands (except `init`), SQL, GC and sync support `--json`. SQL returns `columns`
 and `rows`. Both schema commands support `--output PATH`. The database
 schema describes SQLite columns. Custom properties remain in the JSON
 `metadata` column.

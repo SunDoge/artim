@@ -17,14 +17,13 @@ version:
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features
 cargo test --locked -p artim-cli --no-default-features
-cargo test --locked -p artim-reader
 cargo build --locked --release --workspace --all-features
 cargo +1.95.0 check --locked --workspace --all-targets --all-features
 ```
 
 ## Git releases
 
-GitHub Actions runs the workspace checks and the FFI smoke test on pull requests
+GitHub Actions runs the workspace checks and the loopback sync tests on pull requests
 and pushes to `main`. The CLI matrix uses Rust 1.95.0 and `cargo-zigbuild`
 0.24.1 with Zig 0.16.0 on macOS and 0.15.2 on Windows and Linux. Each target
 runs the executable on its own platform before archiving it with the license.
@@ -42,7 +41,7 @@ PRs can restore caches from `main`, and caches saved by a PR are scoped to it.
 | macOS | Intel and Apple Silicon | `.tar.gz` |
 | Windows | x86-64 and ARM64 | `.zip` |
 
-Pull requests run the workspace checks and FFI smoke test. The six-platform
+Pull requests run the workspace checks and loopback sync tests. The six-platform
 matrix runs for an unpublished version on `main` or in a manual workflow run.
 Manual runs produce test artifacts. For a new version on `main`, release-plz
 creates a Git tag and drafts the GitHub Release. The workflow verifies the tag
@@ -65,91 +64,25 @@ repository's Actions settings. Approve the generated PR's CI runs from the PR
 page. To start those runs automatically, set `RELEASE_PLZ_TOKEN` to an app or
 personal access token with Contents and Pull requests write access.
 
-## Coverage matrix
+## Sync tests
 
-| Area | Automated evidence |
-| --- | --- |
-| Publication | Idempotent staging and publication, fail-safe export, managed blob verification |
-| Snapshots | Digest-verified files, historical lookups, pinned readers during publication |
-| Metadata | Custom JSON fields and query types, read-only SQL, exact versions and SemVer filters |
-| Group plans | Pinned snapshot, named components, exact file paths, loading entrypoints, whole-group receipt |
-| Downloads | HTTP, mirror fallback, SHA-256 and BLAKE3 verification, Range resume, cache reuse |
-| Managed blobs | Streaming import and export, digest mismatch preserves HEAD, verified S3 multipart completion |
-| Storage adapters | Opt-in S3, Hugging Face and ModelScope |
-| HF external import | Size and SHA-256 metadata, commit-pinned URIs, opt-in reads from public repositories |
-| C ABI | Python `ctypes` publishes local snapshots and installs over HTTP with progress and Range resume |
-
-Run the native binding smoke test on Linux with:
+The local CLI tests cover CRUD, read-only SQL and cross-process sync.
+Run the loopback HF, ModelScope and S3 tests after the release build.
 
 ```bash
-cargo build --locked -p artim-ffi --all-features
-python3 crates/artim-ffi/tests/smoke.py target/debug/libartim_ffi.so
+python3 crates/artim-sync/tests/backends.py target/release/artim
 ```
 
-The smoke test starts a local HTTP server backed by a temporary Artim registry.
-
-## Benchmark
+The following tests write to disposable destinations under unique prefixes.
+They leave remote data behind and may incur charges. Export the credentials
+described in [sync.md](sync.md) and select only the intended test.
 
 ```bash
-cargo run --locked --release -p artim-writer --example registry_benchmark -- 100
+ARTIM_HF_REPO=owner/repository cargo test --locked -p artim-cli --test cli_e2e syncs_hf -- --ignored --exact
+ARTIM_MODELSCOPE_REPO=owner/repository cargo test --locked -p artim-cli --test cli_e2e syncs_ms -- --ignored --exact
+ARTIM_TEST_S3_TARGET=s3://test-bucket/artim cargo test --locked -p artim-cli --test cli_e2e syncs_s3 -- --ignored --exact
 ```
 
-The optional argument sets the catalog size. The benchmark reports staging and
-publication time, the model catalog size, and cold and warm model listing.
-
-## Real Hugging Face test
-
-The test writes a commit and is ignored unless explicitly selected:
-
-```bash
-HF_TOKEN=... \
-ARTIM_HF_REPO=owner/repository \
-ARTIM_HF_PROXY=http://127.0.0.1:7890 \
-cargo test -p artim-huggingface \
-  --test huggingface_publisher -- --ignored --nocapture
-```
-
-`ARTIM_HF_PROXY` is optional. The test verifies publication, exact commit pinning, catalog reads, and expected-parent conflict rejection.
-
-The read-only external-reference test does not publish or download model weights:
-
-```bash
-ARTIM_HF_PROXY=http://127.0.0.1:7890 \
-cargo test -p artim-huggingface \
-  --test huggingface_importer -- --ignored --nocapture
-```
-
-It checks Anima's three runtime LFS references at a pinned revision and compares the tokenizer
-digest across two MiniLM revisions.
-
-## Real ModelScope test
-
-The test writes two commits and is also ignored unless explicitly selected:
-
-```bash
-MODELSCOPE_API_TOKEN=... \
-ARTIM_MODELSCOPE_REPO=owner/repository \
-ARTIM_MODELSCOPE_PROXY=http://127.0.0.1:7890 \
-cargo test -p artim-modelscope \
-  --test modelscope_publisher -- --ignored --nocapture
-```
-
-`ARTIM_MODELSCOPE_PROXY` is optional. The test verifies two Snapshot publications, historical
-commit pinning, branch resolution, catalog reads, and immutable view consistency.
-
-Never commit tokens or print them from tests. Real Hub tests must remain ignored by default to avoid
-unexpected remote changes or charges.
-
-## S3-compatible smoke test
-
-Configure the AWS environment for a disposable bucket. The test writes to a unique child
-prefix and verifies file and metadata changes through separate CLI processes.
-
-```bash
-ARTIM_TEST_S3_TARGET=s3://test-bucket/artim \
-cargo test --locked -p artim-cli --features s3 --test cli_e2e \
-  syncs_s3_file_log -- --ignored
-```
-
-This workflow checks single-writer publication. Backblaze B2 conditional writes require a
-separate provider-specific test before an adapter can claim that capability.
+Each test pushes a file, pulls metadata, renames the file, pushes again,
+then downloads and verifies the content in a second repository. B2 conditional
+writes require separate provider-specific testing.

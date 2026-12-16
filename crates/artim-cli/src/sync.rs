@@ -1,9 +1,9 @@
 //! Remote selection for the local file repository.
 use super::{Settings, terminal_upload_progress};
-use artim_core::{LocalStore, ReadStore};
 use artim_huggingface::{HuggingFaceCheckout, HuggingFacePublisher};
 use artim_modelscope::{ModelScopeCheckout, ModelScopePublisher};
 use artim_sync::{Download, Report, Sync};
+use artim_sync::{LocalStore, ReadStore};
 use snafu::{ResultExt, Snafu};
 use std::path::Path;
 use usage_rs::Args;
@@ -13,7 +13,7 @@ pub enum Error {
     #[snafu(transparent)]
     Transfer { source: artim_sync::Error },
     #[snafu(transparent)]
-    Local { source: artim_repository::Error },
+    Local { source: artim_core::Error },
     #[snafu(display(
         "expected hf://owner/repo, ms://owner/repo, s3://bucket/prefix or file:///absolute/path"
     ))]
@@ -73,7 +73,7 @@ enum Backend<'a> {
     Ms(&'a str),
     File(&'a Path),
     #[cfg(feature = "s3")]
-    S3(artim_core::s3::S3Store),
+    S3(artim_s3::S3Store),
 }
 
 impl Remote {
@@ -91,7 +91,7 @@ impl Remote {
         #[cfg(feature = "s3")]
         if url.starts_with("s3://") {
             return Ok(Backend::S3(
-                artim_core::s3::S3Store::from_env(url).context(super::S3Snafu)?,
+                artim_s3::S3Store::from_env(url).context(super::S3Snafu)?,
             ));
         }
         if let Some(dir) = url.strip_prefix("file://")
@@ -284,7 +284,7 @@ pub async fn pull(root: &Path, args: Pull, settings: &Settings) -> Result<(), su
         Backend::S3(store) => Box::new(store),
     };
     if !root.join("index.sqlite").exists() {
-        artim_repository::Repository::init(root).map_err(Error::from)?;
+        artim_core::Repository::init(root).map_err(Error::from)?;
     }
     let result = opt
         .session(root)

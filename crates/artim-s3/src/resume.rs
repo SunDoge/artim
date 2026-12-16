@@ -15,7 +15,7 @@ struct Checkpoint {
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {
-    checksum: crate::Digest,
+    checksum: artim_core::Digest,
     etag: String,
 }
 
@@ -79,7 +79,7 @@ impl S3Store {
                     .await
                     .map_err(|e| remote(key, "read S3 part", e))?;
                 hasher.update(&bytes);
-                let checksum = crate::blake3(&bytes);
+                let checksum = artim_core::blake3(&bytes);
                 let i = index;
                 index += 1;
                 if checkpoint

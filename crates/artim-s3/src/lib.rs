@@ -1,11 +1,11 @@
 mod resume;
-use crate::{
+use artim_core::digest::Hasher;
+use artim_sync::{
     LocalStore,
-    digest::Hasher,
-    registry::FileRef,
+    protocol::FileRef,
     store::{
-        ByteReader, CasCondition, Error as StoreError, GcStore, ObjectStore, ObjectVersion,
-        ReadStore, StoredObject, hash_reader,
+        ByteReader, CasCondition, Error as StoreError, ObjectStore, ObjectVersion, ReadStore,
+        hash_reader,
     },
 };
 use async_trait::async_trait;
@@ -213,7 +213,7 @@ impl ObjectStore for S3Store {
         self.state.as_ref()
     }
     async fn put_immutable(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        // Small catalogs use a conditional PUT directly. Large multipart
+        // Small segments use a conditional PUT directly. Large multipart
         // writes are serialized by the registry mutation lock.
         if bytes.len() > PART_SIZE && self.exists(key).await? {
             if self.get(key).await? != bytes {
@@ -329,52 +329,6 @@ impl ObjectStore for S3Store {
     }
 }
 
-#[async_trait]
-impl GcStore for S3Store {
-    async fn list_prefix(&self, prefix: &str) -> Result<Vec<StoredObject>, StoreError> {
-        let path = self.path(prefix)?;
-        let prefix_parts: Vec<String> = self
-            .prefix
-            .parts()
-            .map(|part| part.as_ref().to_owned())
-            .collect();
-        let mut stream = self.store.list(Some(&path));
-        let mut objects = Vec::new();
-        while let Some(meta) = stream
-            .try_next()
-            .await
-            .map_err(|source| remote(prefix, "LIST S3 prefix", source))?
-        {
-            let parts: Vec<String> = meta
-                .location
-                .parts()
-                .map(|part| part.as_ref().to_owned())
-                .collect();
-            let Some(rest) = parts.strip_prefix(prefix_parts.as_slice()) else {
-                continue;
-            };
-            if rest.is_empty() {
-                continue;
-            }
-            let modified_at = jiff::Timestamp::from_second(meta.last_modified.timestamp()).ok();
-            objects.push(StoredObject {
-                key: rest.join("/"),
-                size: meta.size,
-                modified_at,
-            });
-        }
-        objects.sort_by(|left, right| left.key.cmp(&right.key));
-        Ok(objects)
-    }
-
-    async fn delete(&self, key: &str) -> Result<(), StoreError> {
-        match self.store.delete(&self.path(key)?).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(source) => Err(remote(key, "DELETE S3 object", source)),
-        }
-    }
-}
-
 async fn stream_parts(
     key: &str,
     reader: &mut ByteReader<'_>,
@@ -440,7 +394,7 @@ fn remote(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Algorithm, blake3};
+    use artim_core::{Algorithm, blake3};
     use object_store::memory::InMemory;
 
     #[tokio::test]
@@ -525,34 +479,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s3_gc_store_lists_and_deletes_under_prefix() {
-        let store = S3Store::from_object_store(Arc::new(InMemory::new()), "registry");
-        store
-            .put_immutable("blobs/blake3/aaa", b"alpha")
-            .await
-            .unwrap();
-        store
-            .put_immutable("blobs/blake3/bbb", b"beta")
-            .await
-            .unwrap();
-        store
-            .put_immutable("snapshots/blake3/ccc.json", b"{}")
-            .await
-            .unwrap();
-
-        let blobs = store.list_prefix("blobs").await.unwrap();
-        let keys: Vec<_> = blobs.iter().map(|obj| obj.key.as_str()).collect();
-        assert_eq!(keys, vec!["blobs/blake3/aaa", "blobs/blake3/bbb"]);
-
-        store.delete("blobs/blake3/aaa").await.unwrap();
-        // Deleting an absent key is idempotent.
-        store.delete("blobs/blake3/aaa").await.unwrap();
-        let blobs = store.list_prefix("blobs").await.unwrap();
-        let keys: Vec<_> = blobs.iter().map(|obj| obj.key.as_str()).collect();
-        assert_eq!(keys, vec!["blobs/blake3/bbb"]);
-    }
-
-    #[tokio::test]
     async fn independent_s3_clients_share_the_mutation_lock() {
         let backend = Arc::new(InMemory::new());
         let publisher = S3Store::from_object_store(backend.clone(), "registry");
@@ -602,9 +528,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conditional_creation_keeps_existing_catalog_bytes() {
+    async fn conditional_creation_keeps_existing_segment_bytes() {
         let store = S3Store::from_object_store(Arc::new(InMemory::new()), "registry");
-        let key = "catalog/example.jsonl";
+        let key = "segment/example.jsonl";
         store.put_immutable(key, b"original").await.unwrap();
         store.put_immutable(key, b"original").await.unwrap();
         assert!(matches!(

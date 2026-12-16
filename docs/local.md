@@ -1,9 +1,9 @@
 # Offline file repositories
 
-Use `artim local` for immediate file CRUD in a dedicated directory. No server,
+Use `artim` for immediate file CRUD in a dedicated directory. No server,
 remote credentials, Git checkout or publication is required. The Rust API is
-[artim-repository](../crates/artim-repository/src/lib.rs). The local database
-is the source of truth. Use [local push and pull](sync.md) to exchange
+[artim-core](../crates/artim-core/src/lib.rs). The local database
+is the source of truth. Use [push and pull](sync.md) to exchange
 changes with a remote file log. Use separate directories for the SQLite
 repository and any filesystem destination.
 
@@ -15,24 +15,24 @@ and put `target/release` on PATH. This example uses a temporary directory.
 ```bash
 work=$(mktemp -d)
 export ARTIM_REGISTRY="$work/repo"
-artim local init
+artim init
 printf 'weights' > "$work/input"
-id=$(artim local add "$work/input" --metadata '{"arch":"yolox","width":960}')
-artim local list
-artim local inspect "$id" --json
-artim local sql "SELECT id, size, sha256 FROM file_index WHERE metadata ->> 'width' >= 960" --json
+id=$(artim add "$work/input" --metadata '{"arch":"yolox","width":960}')
+artim list
+artim inspect "$id" --json
+artim sql "SELECT id, size, sha256 FROM file_index WHERE metadata ->> 'width' >= 960" --json
 
-artim local update "$id" --name model.onnx --metadata '{"format":"onnx"}'
-printf 'new weights' | artim local update "$id" --file -
-artim local verify "$id"
-artim local get "$id" "$work/restored.onnx"
+artim update "$id" --name model.onnx --metadata '{"format":"onnx"}'
+printf 'new weights' | artim update "$id" --file -
+artim verify "$id"
+artim get "$id" "$work/restored.onnx"
 
-artim local remove "$id"
-artim local gc --dry-run
-artim local gc
+artim remove "$id"
+artim gc --dry-run
+artim gc
 ```
 
-Use `artim --registry PATH local ...` to override the directory. Both
+Use `artim --registry PATH ...` to override the directory. Both
 `add -` and `update ID --file -` stream stdin. The optional display name is
 independent of the source and destination paths. The CLI prints the ID on
 successful add, update, get, verify and remove. Pass `--json` for the full
@@ -41,7 +41,7 @@ record. Metadata must be a JSON object. Updates use JSON Merge Patch, so
 
 ## Local layout and invariants
 
-- `index.sqlite` uses [schema version 1](../crates/artim-repository/migrations/001.sql).
+- `index.sqlite` uses [schema version 1](../crates/artim-core/migrations/001.sql).
   Each addition creates a UUID in `files`. Replacing bytes preserves the ID
   and creation timestamp. `blobs` stores the length and both lowercase hex
   hashes once per distinct content. `file_index` joins the two tables.
@@ -59,7 +59,7 @@ record. Metadata must be a JSON object. Updates use JSON Merge Patch, so
   unreferenced digest paths, including orphans from failed commits. Keep
   unrelated files out of the reserved blob tree. GC cannot recover removed
   records or preserve files referenced only by an external database copy.
-- Use a single read-only SQL query with `local sql`. JSON properties remain
+- Use a single read-only SQL query with `sql`. JSON properties remain
   typed inside `metadata`. Use `LIMIT` for large results. Direct changes to
   Artim tables or blob paths bypass validation. Back up both the SQLite
   database and blob tree together while writes and GC are stopped.

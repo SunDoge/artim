@@ -1,11 +1,11 @@
-use artim_core::{
+use artim_core::Repository;
+use artim_sync::UploadProgress;
+use artim_sync::{Download, Push, Sync};
+use artim_sync::{
     LocalStore, ObjectStore, ReadStore,
-    registry::HEAD,
+    protocol::HEAD,
     store::{CasCondition, Error},
 };
-use artim_repository::Repository;
-use artim_sync::{Download, Push, Sync};
-use artim_writer::UploadProgress;
 use async_trait::async_trait;
 use tempfile::tempdir;
 
@@ -59,7 +59,7 @@ async fn rejected_head_and_lost_confirmation_retry_exact_candidate() {
     let old = remote.get(HEAD).await.unwrap();
     repo.add(&b"second"[..], None, Default::default()).unwrap();
     let candidate = plan(&repo).await;
-    let id = candidate.delta().head.snapshot_id.clone();
+    let id = candidate.delta().head().snapshot_id.clone();
     assert!(
         candidate
             .upload(&RejectHead(remote.clone()), &progress)
@@ -68,7 +68,7 @@ async fn rejected_head_and_lost_confirmation_retry_exact_candidate() {
     );
     assert_eq!(remote.get(HEAD).await.unwrap(), old);
     let retry = plan(&repo).await;
-    assert_eq!(retry.delta().head.snapshot_id, id);
+    assert_eq!(retry.delta().head().snapshot_id, id);
     retry
         .delta()
         .upload(retry.root(), &remote, &progress)
@@ -136,7 +136,7 @@ async fn corrupt_download_does_not_replace_sqlite_view() {
     let before = b.list().unwrap();
     a.add(&b"second"[..], None, Default::default()).unwrap();
     let push = plan(&a).await;
-    let key = artim_core::registry::blob_key(&artim_core::blake3(b"second"));
+    let key = artim_sync::protocol::blob_key(&artim_core::blake3(b"second"));
     push.upload(&remote, &progress).await.unwrap();
     std::fs::write(remote.root().join(&key), b"broken").unwrap();
     assert!(
@@ -159,7 +159,7 @@ async fn corrupt_download_does_not_replace_sqlite_view() {
 fn segment(push: &Push) -> (String, Vec<u8>) {
     let mut keys = push
         .delta()
-        .files
+        .files()
         .keys()
         .filter(|k| k.starts_with("segments/"));
     let key = keys.next().unwrap().clone();
@@ -209,7 +209,7 @@ async fn append_only_file_changes_replay_from_empty_or_earlier_snapshot() {
     assert_eq!(change["id"], first.id);
     assert_eq!(change["name"], "renamed");
     assert!(change.get("record").is_none());
-    assert_eq!(edit.delta().files.len(), 2);
+    assert_eq!(edit.delta().files().len(), 2);
     edit.upload(&remote, &progress).await.unwrap();
     a.remove(&other.id).unwrap();
     let removal = plan(&a).await;
@@ -220,7 +220,7 @@ async fn append_only_file_changes_replay_from_empty_or_earlier_snapshot() {
     );
     removal.upload(&remote, &progress).await.unwrap();
     assert_eq!(remote.get(&key).await.unwrap(), raw);
-    assert!(plan(&a).await.delta().files.is_empty());
+    assert!(plan(&a).await.delta().files().is_empty());
     let fresh = Repository::init(dir.path().join("fresh")).unwrap();
     for client in [&b, &fresh] {
         let report = session(client)
@@ -261,8 +261,8 @@ async fn corrupted_jsonl_does_not_advance_local_state() {
     std::fs::write(&path, &raw).unwrap();
     assert!(matches!(
         session(&b).await.pull(&remote, Download::Metadata).await,
-        Err(artim_sync::Error::Registry {
-            source: artim_core::registry::Error::DigestMismatch { .. }
+        Err(artim_sync::Error::Protocol {
+            source: artim_sync::protocol::Error::DigestMismatch { .. }
         })
     ));
     assert!(b.list().unwrap().is_empty());
@@ -274,4 +274,21 @@ async fn corrupted_jsonl_does_not_advance_local_state() {
         .await
         .unwrap();
     assert_eq!(a.list().unwrap(), b.list().unwrap());
+}
+
+#[test]
+fn only_file_log_heads_with_consistent_identity_are_accepted() {
+    use artim_sync::protocol::{Error, FileRef, Head};
+    let head = Head::new(1, FileRef::new(b"snapshot"));
+    let mut wire = serde_json::to_value(&head).unwrap();
+    let decode = |value: &serde_json::Value| Head::decode(&serde_json::to_vec(value).unwrap());
+    assert_eq!(decode(&wire).unwrap(), head);
+    wire["format"] = 3.into();
+    assert!(matches!(
+        decode(&wire),
+        Err(Error::UnsupportedFormat { format: 3 })
+    ));
+    wire["format"] = 4.into();
+    wire["snapshot_id"] = "other".into();
+    assert!(matches!(decode(&wire), Err(Error::History { .. })));
 }

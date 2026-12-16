@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   ci:
-    name: Rust and FFI checks
+    name: Rust and CLI checks
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,8 +32,6 @@ jobs:
         run: cargo test --locked --workspace --all-features
       - name: Build release binaries and libraries
         run: cargo build --locked --release --workspace --all-features
-      - name: Smoke test the shared library
-        run: python3 crates/artim-ffi/tests/smoke.py target/release/libartim_ffi.so
       - name: Exercise incremental HF, ModelScope and S3 sync on loopback
         run: python3 crates/artim-sync/tests/backends.py target/release/artim
 
