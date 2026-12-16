@@ -1,6 +1,6 @@
 //! Manage local files. Only explicit push and pull commands contact a remote.
 use super::Command;
-use artim_core::{Metadata, Repository};
+use artim::{Metadata, Repository};
 use snafu::{ResultExt, Snafu};
 use std::{
     fs::File,
@@ -89,7 +89,7 @@ pub(super) struct Gc {
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(transparent)]
-    Repository { source: artim_core::Error },
+    Repository { source: artim::RepositoryError },
     #[snafu(display("open input {}: {source}",path.display()))]
     Input { path: PathBuf, source: io::Error },
     #[snafu(display("--metadata expects a JSON object: {source}"))]

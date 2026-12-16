@@ -17,6 +17,7 @@ git_release_name = "Artim v{{ version }}"
 git_release_generate_notes = true
 changelog_path = "CHANGELOG.md"
 changelog_include = [
+    "artim",
     "artim-core",
     "artim-huggingface",
     "artim-modelscope",

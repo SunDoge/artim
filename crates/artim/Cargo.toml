@@ -1,0 +1,23 @@
+[package]
+name = "artim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["s3"]
+s3 = ["dep:artim-s3"]
+
+[dependencies]
+artim-core = { path = "../artim-core" }
+artim-huggingface = { path = "../artim-huggingface" }
+artim-modelscope = { path = "../artim-modelscope" }
+artim-s3 = { path = "../artim-s3", optional = true }
+artim-sync = { path = "../artim-sync" }
+snafu.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde.workspace = true

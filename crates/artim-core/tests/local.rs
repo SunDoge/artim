@@ -196,3 +196,61 @@ fn independent_writers_share_content() {
         vec![vec![json!(1)]]
     );
 }
+
+#[test]
+fn convenience_import_edit_and_query() -> artim_core::Result<()> {
+    use artim_core::params;
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct Checkpoint {
+        step: u32,
+        kind: String,
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("weights.bin");
+    fs::write(&input, b"abc").unwrap();
+    let root = tmp.path().join("repo");
+    let mut repo = Repository::open_or_init(&root)?;
+    let meta = Checkpoint {
+        step: 1,
+        kind: "train".into(),
+    };
+    let first = repo.add_file(&input, &meta)?;
+    assert_eq!(first.name, None);
+    assert_eq!(first.metadata_as::<Checkpoint>()?, meta);
+    let second = repo.add_bytes(b"abc", json!({"step":2}))?;
+    assert_eq!(first.blake3, second.blake3);
+    repo.patch_metadata(&first.id, json!({"step":3}))?;
+    repo.rename(&first.id, "latest")?;
+    fs::write(&input, b"xyz").unwrap();
+    let updated = repo.replace_file(&first.id, &input)?;
+    assert_eq!(updated.name.as_deref(), Some("latest"));
+    assert_eq!(updated.metadata_as::<Checkpoint>()?.step, 3);
+    assert_ne!(updated.blake3, first.blake3);
+    drop(repo);
+    let mut repo = Repository::open_or_init(root)?;
+    let files = repo.query_files(
+        "SELECT * FROM file_index WHERE metadata ->> 'kind' = ? AND metadata ->> 'step' >= ?",
+        params!["train", 3],
+    )?;
+    assert_eq!(files, [updated]);
+    let count = repo.query_params("SELECT COUNT(*) FROM files WHERE name = ?", ["' OR 1=1 --"])?;
+    assert_eq!(count.rows[0][0], 0);
+    assert!(repo.query_files("DELETE FROM files", []).is_err());
+    assert!(
+        repo.query_params("SELECT ?; DELETE FROM files", [1])
+            .is_err()
+    );
+    assert!(repo.add_bytes(b"bad", json!([1, 2])).is_err());
+    assert!(repo.patch_metadata(&first.id, 42).is_err());
+    assert_eq!(repo.list()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn open_or_init_preserves_invalid_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.sqlite");
+    fs::write(&path, b"not a database").unwrap();
+    assert!(Repository::open_or_init(tmp.path()).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"not a database");
+}

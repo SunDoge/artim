@@ -81,7 +81,10 @@ pub enum Download<'a> {
 
 impl Sync {
     pub async fn open(root: &Path, identity: &str) -> Result<Self> {
-        let repo = Repository::open(root)?;
+        Self::from_repository(Repository::open(root)?, identity).await
+    }
+
+    pub async fn from_repository(repo: Repository, identity: &str) -> Result<Self> {
         let path = repo
             .root()
             .join(".artim-sync")

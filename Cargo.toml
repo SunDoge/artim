@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/artim",
     "crates/artim-core",
     "crates/artim-cli",
     "crates/artim-huggingface",

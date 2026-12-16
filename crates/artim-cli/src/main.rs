@@ -1,4 +1,4 @@
-use artim_sync::{UploadEvent, UploadProgress};
+use artim::{UploadEvent, UploadProgress};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use snafu::{ResultExt, Snafu, ensure};
@@ -104,7 +104,7 @@ enum Error {
     #[snafu(transparent)]
     Local { source: local::Error },
     #[snafu(transparent)]
-    Repository { source: artim_core::Error },
+    Repository { source: artim::RepositoryError },
     #[snafu(display("failed to resolve Artim configuration"))]
     ConfigLayer {
         source: usage_rs::config::LayerError,
@@ -122,13 +122,6 @@ enum Error {
     Completion { source: usage_rs::completion::Error },
     #[snafu(display("could not determine the current directory"))]
     CurrentDirectory { source: std::io::Error },
-    #[cfg(feature = "s3")]
-    #[snafu(display("S3 configuration failed: {source}"))]
-    S3 { source: artim_s3::Error },
-    #[snafu(display("Hugging Face operation failed: {source}"))]
-    HuggingFace { source: artim_huggingface::Error },
-    #[snafu(display("ModelScope operation failed: {source}"))]
-    ModelScope { source: artim_modelscope::Error },
     #[snafu(display("failed to encode or decode JSON document: {source}"))]
     Document { source: serde_json::Error },
     #[snafu(display("command requires a local registry directory, got {url:?}"))]
@@ -181,14 +174,14 @@ async fn entrypoint() -> Result<(), Error> {
         #[cfg(feature = "tui")]
         Command::Tui(_) => {
             tui::ensure_terminal()?;
-            let files = artim_core::Repository::open(root)?.list()?;
+            let files = artim::Repository::open(root)?.list()?;
             Ok(tui::run(root.display().to_string(), files)?)
         }
         Command::Schema(args) => {
             let mut bytes = match args.kind {
                 SchemaKind::Config => serde_json::to_vec_pretty(&schemars::schema_for!(Settings)),
                 SchemaKind::Db => {
-                    serde_json::to_vec_pretty(&artim_core::Repository::open(root)?.schema()?)
+                    serde_json::to_vec_pretty(&artim::Repository::open(root)?.schema()?)
                 }
             }
             .context(DocumentSnafu)?;

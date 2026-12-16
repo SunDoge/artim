@@ -115,8 +115,8 @@ fn local_files_survive_processes_without_publish() {
     let first = json(&["inspect", id, "--json"]);
     assert_eq!(first["name"], serde_json::Value::Null);
     assert_eq!(first["size"], 5);
-    assert_eq!(first["blake3"], artim_core::blake3(b"first").to_string());
-    assert_eq!(first["sha256"], artim_core::sha256(b"first").to_string());
+    assert_eq!(first["blake3"], artim::blake3(b"first").to_string());
+    assert_eq!(first["sha256"], artim::sha256(b"first").to_string());
     assert!(
         !artim(&root, &["update", id, "--metadata", "[]"])
             .status
@@ -140,7 +140,7 @@ fn local_files_survive_processes_without_publish() {
         serde_json::json!({"kind":"model","width":640})
     );
     assert_eq!(updated["name"], "model.onnx");
-    assert_eq!(updated["sha256"], artim_core::sha256(b"second").to_string());
+    assert_eq!(updated["sha256"], artim::sha256(b"second").to_string());
     assert_eq!(json(&["list", "--json"])[0], updated);
     assert_eq!(json(&["verify", id, "--json"]), updated);
     assert_eq!(

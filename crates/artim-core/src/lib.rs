@@ -1,13 +1,15 @@
 //! Offline file repository. SQLite owns logical records and references.
 //! Content is immutable and is installed before committing a reference.
 pub mod blob;
+mod convenience;
+pub use rusqlite::params;
 pub mod digest;
 pub use digest::{Algorithm, Digest, blake3, sha256};
 mod query;
 pub use query::{Column, DatabaseSchema, QueryResult, TableSchema};
 
 use blob::{Content, Staged};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
@@ -52,6 +54,13 @@ pub enum Error {
     ConcurrentEdit,
     #[snafu(display("invalid remote file record {id:?}"))]
     InvalidRecord { id: String },
+    #[snafu(display("decode metadata for file {id}: {source}"))]
+    DecodeMetadata {
+        id: String,
+        source: serde_json::Error,
+    },
+    #[snafu(display("metadata must serialize to a JSON object: {source}"))]
+    Metadata { source: serde_json::Error },
     #[snafu(display("expected one read-only SQL query"))]
     ReadOnly,
     #[snafu(display("use hex() for binary SQL columns"))]

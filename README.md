@@ -45,6 +45,7 @@ artim push "file://$PWD/remote"
 
 ## Documentation
 
+- [Rust SDK and runnable checkpoint example](docs/rust.md)
 - [Manage local files with SQLite and BLAKE3](docs/local.md)
 - [Sync local repositories with HF, ModelScope and S3](docs/sync.md)
 - [CLI queries, downloads, and agent skill](docs/cli.md)

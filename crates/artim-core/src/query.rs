@@ -1,4 +1,4 @@
-use crate::{BinarySnafu, OpenSnafu, ReadOnlySnafu, Repository, Result};
+use crate::{BinarySnafu, FileRecord, OpenSnafu, ReadOnlySnafu, Repository, Result};
 use rusqlite::{
     Connection, OpenFlags,
     fallible_iterator::FallibleIterator,
@@ -19,6 +19,45 @@ pub struct QueryResult {
 impl Repository {
     /// Run a single read-only query on a separate connection.
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
+        self.query_params(sql, [])
+    }
+
+    /// Bind SQLite parameters without interpolating values into SQL.
+    pub fn query_params(&self, sql: &str, params: impl rusqlite::Params) -> Result<QueryResult> {
+        self.read_only(sql, |stmt| {
+            let columns = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
+            let mut cursor = stmt.query(params)?;
+            let mut rows = Vec::new();
+            while let Some(row) = cursor.next()? {
+                let mut values = Vec::with_capacity(columns.len());
+                for i in 0..columns.len() {
+                    values.push(match row.get_ref(i)? {
+                        ValueRef::Null => Value::Null,
+                        ValueRef::Integer(n) => n.into(),
+                        ValueRef::Real(n) => n.into(),
+                        ValueRef::Text(_) => row.get::<_, String>(i)?.into(),
+                        ValueRef::Blob(_) => return BinarySnafu.fail(),
+                    });
+                }
+                rows.push(values);
+            }
+            Ok(QueryResult { columns, rows })
+        })
+    }
+
+    /// Return full file records from a SELECT projecting all file_index columns.
+    pub fn query_files(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<FileRecord>> {
+        self.read_only(sql, |stmt| {
+            let rows = stmt.query_map(params, FileRecord::decode)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    fn read_only<T>(
+        &self,
+        sql: &str,
+        execute: impl FnOnce(&mut rusqlite::Statement<'_>) -> Result<T>,
+    ) -> Result<T> {
         let path = self.root.join("index.sqlite");
         let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .context(OpenSnafu { path })?;
@@ -43,23 +82,7 @@ impl Repository {
                 && batch.next()?.is_none(),
             ReadOnlySnafu
         );
-        let columns = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
-        let mut cursor = stmt.query([])?;
-        let mut rows = Vec::new();
-        while let Some(row) = cursor.next()? {
-            let mut values = Vec::with_capacity(columns.len());
-            for i in 0..columns.len() {
-                values.push(match row.get_ref(i)? {
-                    ValueRef::Null => Value::Null,
-                    ValueRef::Integer(n) => n.into(),
-                    ValueRef::Real(n) => n.into(),
-                    ValueRef::Text(_) => row.get::<_, String>(i)?.into(),
-                    ValueRef::Blob(_) => return BinarySnafu.fail(),
-                });
-            }
-            rows.push(values);
-        }
-        Ok(QueryResult { columns, rows })
+        execute(&mut stmt)
     }
 }
 
