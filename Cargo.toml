@@ -22,7 +22,7 @@ base64 = "0.23.1"
 blake3 = "1.8.7"
 dotenvy = "0.15.7"
 futures-util = "0.3.31"
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 hf-hub = { version = "1.0.0", features = ["rustls-tls"] }
 hex = "0.4"
 jiff = { version = "1.0.3", default-features = false, features = ["std", "serde"] }
