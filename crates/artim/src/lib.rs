@@ -1,7 +1,7 @@
 //! Local SQLite file management and incremental sync over file, HF, MS and S3 URLs.
 pub use artim_core::{
-    DatabaseSchema, Error as RepositoryError, FileRecord, GcReport, Metadata, QueryResult,
-    Repository, blake3, params, sha256,
+    Artifact, DatabaseSchema, Error as RepositoryError, FileRecord, GcReport, Inventory, Member,
+    Metadata, QueryResult, Repository, blake3, params, sha256,
 };
 use artim_huggingface::{HuggingFaceCheckout, HuggingFacePublisher};
 use artim_modelscope::{ModelScopeCheckout, ModelScopePublisher};
@@ -288,6 +288,11 @@ impl Remote {
     pub async fn pull_file(&self, root: impl AsRef<Path>, id: &str) -> Result<Report> {
         self.pull_selected(root, Download::File(id)).await
     }
+    /// Cache all members of one artifact using one remote snapshot.
+    pub async fn pull_artifact(&self, root: impl AsRef<Path>, id: &str) -> Result<Report> {
+        self.pull_selected(root, Download::Artifact(id)).await
+    }
+
     /// Fetch one file into a local repository and export verified bytes to a new path.
     /// The synchronized index and cached blob remain available if export fails.
     pub async fn download(

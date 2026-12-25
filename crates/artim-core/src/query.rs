@@ -1,4 +1,4 @@
-use crate::{BinarySnafu, FileRecord, OpenSnafu, ReadOnlySnafu, Repository, Result};
+use crate::{Artifact, BinarySnafu, FileRecord, OpenSnafu, ReadOnlySnafu, Repository, Result};
 use rusqlite::{
     Connection, OpenFlags,
     fallible_iterator::FallibleIterator,
@@ -49,6 +49,18 @@ impl Repository {
     pub fn query_files(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<FileRecord>> {
         self.read_only(sql, |stmt| {
             let rows = stmt.query_map(params, FileRecord::decode)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Return full artifacts from a SELECT projecting all artifact_index columns.
+    pub fn query_artifacts(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<Artifact>> {
+        self.read_only(sql, |stmt| {
+            let rows = stmt.query_map(params, Artifact::decode)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }

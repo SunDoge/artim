@@ -1,6 +1,6 @@
 //! Manage local files. Only explicit push and pull commands contact a remote.
 use super::Command;
-use artim::{Metadata, Repository};
+use artim::{Member, Metadata, Repository};
 use snafu::{ResultExt, Snafu};
 use std::{
     fs::File,
@@ -23,6 +23,20 @@ pub(super) struct Add {
     #[usage(long)]
     name: Option<String>,
     /// JSON object of searchable properties
+    #[usage(long)]
+    metadata: Option<String>,
+    #[usage(long)]
+    json: bool,
+}
+
+/// Create an artifact from ROLE=FILE_ID members, or replace membership with --id
+#[derive(Debug, Args)]
+pub(super) struct Bundle {
+    members: Vec<String>,
+    /// Existing artifact ID to edit
+    #[usage(long)]
+    id: Option<String>,
+    /// Searchable JSON object (merge patch when editing)
     #[usage(long)]
     metadata: Option<String>,
     #[usage(long)]
@@ -88,6 +102,8 @@ pub(super) struct Gc {
 
 #[derive(Debug, Snafu)]
 pub enum Error {
+    #[snafu(display("expected ROLE=FILE_ID, got {member:?}"))]
+    MemberSyntax { member: String },
     #[snafu(transparent)]
     Repository { source: artim::RepositoryError },
     #[snafu(display("open input {}: {source}",path.display()))]
@@ -119,6 +135,53 @@ pub(super) fn run(command: Command, root: &Path) -> Result<(), Error> {
     }
     let mut repo = Repository::open(root)?;
     let (record, json) = match command {
+        Command::Bundle(args) => {
+            let files = args
+                .members
+                .iter()
+                .map(|member| {
+                    let Some((role, id)) = member.split_once('=') else {
+                        return MemberSyntaxSnafu { member }.fail();
+                    };
+                    Ok(Member::new(role, id))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let meta = metadata(args.metadata)?;
+            let item = match args.id {
+                Some(id) => {
+                    repo.update_artifact(&id, meta, (!files.is_empty()).then_some(files))?
+                }
+                None => repo.create_artifact(meta, files)?,
+            };
+            return artifact_output(&mut out, &item, args.json);
+        }
+        Command::Artifacts(args) => {
+            let artifacts = repo.artifacts()?;
+            if args.json {
+                return json_line(&mut out, &artifacts);
+            }
+            writeln!(out, "ID  FILES  METADATA").context(OutputSnafu)?;
+            for a in artifacts {
+                writeln!(out, "{}  {}  {}", a.id, a.files.len(), a.metadata)
+                    .context(OutputSnafu)?;
+            }
+            return Ok(());
+        }
+        Command::Inspect(args) if args.id.starts_with("art_") => {
+            let item = repo.artifact(&args.id)?;
+            if args.json {
+                return json_line(&mut out, &item);
+            }
+            return writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&item).context(EncodeSnafu)?
+            )
+            .context(OutputSnafu);
+        }
+        Command::Remove(args) if args.id.starts_with("art_") => {
+            return artifact_output(&mut out, &repo.remove_artifact(&args.id)?, args.json);
+        }
         Command::Add(args) => (
             repo.add(
                 input(&args.file)?,
@@ -233,4 +296,12 @@ pub(super) fn run(command: Command, root: &Path) -> Result<(), Error> {
 pub(super) fn json_line(out: &mut impl Write, value: &impl serde::Serialize) -> Result<(), Error> {
     serde_json::to_writer(&mut *out, value).context(EncodeSnafu)?;
     writeln!(out).context(OutputSnafu)
+}
+
+fn artifact_output(out: &mut impl Write, item: &artim::Artifact, json: bool) -> Result<(), Error> {
+    if json {
+        json_line(out, item)
+    } else {
+        writeln!(out, "{}", item.id).context(OutputSnafu)
+    }
 }

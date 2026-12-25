@@ -45,7 +45,7 @@ pub struct Pull {
     /// Synchronize metadata without downloading file bodies
     #[usage(long)]
     metadata_only: bool,
-    /// Synchronize metadata and download just this file
+    /// Synchronize metadata and download one file or all members of an artifact
     #[usage(long)]
     id: Option<String>,
 }
@@ -77,8 +77,8 @@ impl Remote {
             return Ok(super::local::json_line(&mut std::io::stdout().lock(), &r)?);
         }
         println!(
-            "{} sequence={} files={} changed_blobs={}",
-            r.snapshot_id, r.sequence, r.files, r.changed_blobs
+            "{} sequence={} files={} artifacts={} changed_blobs={}",
+            r.snapshot_id, r.sequence, r.files, r.artifacts, r.changed_blobs
         );
         Ok(())
     }
@@ -104,6 +104,7 @@ pub async fn pull(root: &Path, args: Pull, settings: &Settings) -> Result<(), su
     let mode = match (args.metadata_only, args.id.as_deref()) {
         (true, Some(_)) => return Err(SelectionSnafu.build().into()),
         (true, None) => Download::Metadata,
+        (false, Some(id)) if id.starts_with("art_") => Download::Artifact(id),
         (false, Some(id)) => Download::File(id),
         _ => Download::All,
     };

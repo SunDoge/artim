@@ -31,11 +31,14 @@ enum Command {
     Init(local::Init),
     Add(local::Add),
     List(local::List),
-    /// Show a file record and its digests
+    Bundle(local::Bundle),
+    /// List logical artifacts with their members
+    Artifacts(local::List),
+    /// Show a file or artifact record
     Inspect(local::Id),
     Get(local::Get),
     Update(local::Update),
-    /// Delete a file record and leave its bytes for GC
+    /// Remove an artifact or an unreferenced file record
     Remove(local::Id),
     /// Check stored bytes against both digests and size
     Verify(local::Id),

@@ -3,7 +3,7 @@ mod log;
 pub mod protocol;
 pub mod store;
 mod transfer;
-use artim_core::{Algorithm, Digest, FileRecord, Repository, blake3};
+use artim_core::{Algorithm, Artifact, Digest, FileRecord, Inventory, Repository, blake3};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use protocol::{HEAD, Head, blob_key};
 use serde::Serialize;
@@ -58,6 +58,7 @@ pub struct Report {
     pub snapshot_id: String,
     pub sequence: u64,
     pub files: usize,
+    pub artifacts: usize,
     pub changed_blobs: usize,
 }
 
@@ -77,6 +78,7 @@ pub enum Download<'a> {
     All,
     Metadata,
     File(&'a str),
+    Artifact(&'a str),
 }
 
 impl Sync {
@@ -112,7 +114,9 @@ impl Sync {
     /// Generate a disposable upload tree. Only newly referenced blobs need
     /// links. Content-derived IDs make retries deterministic.
     pub async fn prepare(self) -> Result<Push> {
-        let rows = self.repo.list()?;
+        let inventory = self.repo.inventory()?;
+        inventory.validate()?;
+        let rows = &inventory.files;
         let scratch = self.cache.root().join("exports");
         fs::create_dir_all(&scratch).await.context(IoSnafu {
             operation: "create export directory",
@@ -125,9 +129,9 @@ impl Sync {
         let out = LocalStore::new(work.path());
         let view = log::View::local(&self.cache).await?;
         let mut previous: HashSet<_> = view.rows.values().map(|r| r.blake3.clone()).collect();
-        let mut delta = view.append(&self.cache, &out, &rows).await?;
+        let mut delta = view.append(&self.cache, &out, &inventory).await?;
         let mut added = 0;
-        for row in &rows {
+        for row in rows {
             if !previous.insert(row.blake3.clone()) {
                 continue;
             }
@@ -170,6 +174,7 @@ impl Sync {
             delta,
             added,
             count: rows.len(),
+            artifacts: inventory.artifacts.len(),
         })
     }
 
@@ -179,23 +184,35 @@ impl Sync {
         let raw = source.get(HEAD).await?;
         let snapshot = Head::decode(&raw)?;
         let mut view = log::View::local(&self.cache).await?;
-        let current = self.repo.list()?;
+        let current = self.repo.inventory()?;
         let clean = view.matches(&current);
         view.advance(source, &self.cache, snapshot.clone()).await?;
         ensure!(clean || view.matches(&current), DirtySnafu);
-        let mut rows: Vec<_> = view.rows.into_values().collect();
-        rows.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
+        let next = Inventory {
+            files: view.rows.into_values().collect(),
+            artifacts: view.artifacts.into_values().collect(),
+        };
+        next.validate()?;
+        let selected: HashSet<&str> = match mode {
+            Download::Artifact(id) => {
+                let artifact = next
+                    .artifacts
+                    .iter()
+                    .find(|a| a.id == id)
+                    .context(InvalidSnafu { id })?;
+                artifact.files.iter().map(|f| f.file_id.as_str()).collect()
+            }
+            Download::File(id) => {
+                ensure!(next.files.iter().any(|r| r.id == id), InvalidSnafu { id });
+                HashSet::from([id])
+            }
+            _ => HashSet::new(),
+        };
+        let required =
+            |row: &FileRecord| matches!(mode, Download::All) || selected.contains(row.id.as_str());
         let mut pending = HashMap::new();
-        if !matches!(mode, Download::Metadata) {
-            if let Download::File(id) = mode {
-                ensure!(rows.iter().any(|r| r.id == id), InvalidSnafu { id });
-            }
-            for row in &rows {
-                if matches!(mode, Download::File(id) if id!=row.id) {
-                    continue;
-                }
-                pending.entry(row.blake3.clone()).or_insert(row);
-            }
+        for row in next.files.iter().filter(|r| required(r)) {
+            pending.entry(row.blake3.clone()).or_insert(row);
         }
         let repo = &self.repo;
         let downloads: HashMap<_, _> = stream::iter(pending.into_values())
@@ -239,16 +256,13 @@ impl Sync {
             .await?;
         let changed_blobs = downloads.len();
         self.repo
-            .restore_records(&current, &rows, downloads, |row| match mode {
-                Download::All => true,
-                Download::Metadata => false,
-                Download::File(id) => row.id == id,
-            })?;
+            .restore_records(&current, &next, downloads, required)?;
         self.cache.put_mutable(HEAD, &raw).await?;
         Ok(Report {
             snapshot_id: snapshot.snapshot_id,
             sequence: snapshot.sequence,
-            files: rows.len(),
+            files: next.files.len(),
+            artifacts: next.artifacts.len(),
             changed_blobs,
         })
     }
@@ -261,6 +275,7 @@ pub struct Push {
     delta: FileDelta,
     added: usize,
     count: usize,
+    artifacts: usize,
 }
 
 impl Push {
@@ -332,6 +347,7 @@ impl Push {
             snapshot_id: self.delta.head.snapshot_id,
             sequence: self.delta.head.sequence,
             files: self.count,
+            artifacts: self.artifacts,
             changed_blobs: self.added,
         })
     }

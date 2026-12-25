@@ -85,3 +85,25 @@ Each pull refreshes the entire index and checks for conflicting local edits.
 IDs survive content changes, so a later download can resolve a newer revision
 than the preceding query. Compare the returned BLAKE3 with the selected
 record before using the output if your application requires the same bytes.
+
+## Group files
+
+```rust
+use artim::{Member, Repository};
+
+fn checkpoint(repo: &mut Repository, a: &str, b: &str) -> artim::Result<()> {
+    let group = repo.create_artifact(
+        std::collections::BTreeMap::from([("step", 100)]),
+        [Member::new("shard", a), Member::new("shard", b)],
+    )?;
+    let matches = repo.query_artifacts(
+        "SELECT * FROM artifact_index WHERE metadata ->> 'step' >= ?",
+        [100],
+    )?;
+    assert!(matches.contains(&group));
+    Ok(())
+}
+```
+
+Use `remote.pull_artifact(cache, &group.id).await?` on a reader after
+publication. Each member's `file_id` can then be exported separately.

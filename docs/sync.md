@@ -57,6 +57,12 @@ For example, with abbreviated values for readability,
 {"op":"delete","id":"…"}
 ```
 
+An `artifact` operation carries the complete collection, including its
+`id`, `metadata`, timestamps and `files` array of `{role, file_id}` pairs.
+A `delete_artifact` operation removes the collection by ID. Membership
+edits alone require no blob uploads. Upgrade readers before publishing
+collections. Earlier format 4 binaries reject these additional operations.
+
 Segments target 4 MiB and never split a record. A single line may use up to
 32 MiB. The manifest stores `sequence`, a `parent` snapshot reference (null
 at the root) and all `segments` in replay order. Each reference contains
@@ -83,7 +89,9 @@ migrations and database pages stay local.
   Incrementality is per blob. Replacing part of a file creates a whole new blob.
 - Pull creates the local repository if needed. The default downloads missing
   content and verifies all files. `--metadata-only` fetches the index.
-  `--id UUID` fetches the index and verifies just the selected file. Both
+  `--id UUID` fetches the index and verifies just the selected file.
+  With an `art_` ID it caches all members from one snapshot. Use
+  `artim inspect ID --json` and `artim get FILE_ID OUTPUT` for export. Both
   options update the entire local file listing. Download a missing body before
   using `get` or pushing to a different, empty destination.
 - Retry the same push after a failed response before editing further. Pull

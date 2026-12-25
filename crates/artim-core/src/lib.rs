@@ -1,7 +1,9 @@
 //! Offline file repository. SQLite owns logical records and references.
 //! Content is immutable and is installed before committing a reference.
+mod artifact;
 pub mod blob;
 mod convenience;
+pub use artifact::{Artifact, Inventory, Member};
 pub use rusqlite::params;
 pub mod digest;
 pub use digest::{Algorithm, Digest, blake3, sha256};
@@ -40,7 +42,7 @@ pub enum Error {
     },
     #[snafu(context(false), display("local file index operation failed: {source}"))]
     Sql { source: rusqlite::Error },
-    #[snafu(display("expected an Artim local index (version 1) at {}",path.display()))]
+    #[snafu(display("expected an Artim local index (versions 1 through 3) at {}",path.display()))]
     Format { path: PathBuf },
     #[snafu(display("refusing to initialize over existing repository data at {}",path.display()))]
     Occupied { path: PathBuf },
@@ -50,6 +52,12 @@ pub enum Error {
     Conflict { hash: String },
     #[snafu(display("provide new content, a name or metadata for the update"))]
     EmptyUpdate,
+    #[snafu(display("unknown artifact ID {id:?}"))]
+    MissingArtifact { id: String },
+    #[snafu(display("invalid artifact {id}: {reason}"))]
+    InvalidArtifact { id: String, reason: &'static str },
+    #[snafu(display("file {id} belongs to artifact {owner}, remove it from the artifact first"))]
+    InUse { id: String, owner: String },
     #[snafu(display("local records changed during sync, retry against the current state"))]
     ConcurrentEdit,
     #[snafu(display("invalid remote file record {id:?}"))]
@@ -218,15 +226,29 @@ impl Repository {
                 .is_file(),
             FormatSnafu { path: &path }
         );
-        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .context(OpenSnafu { path: &path })?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")?;
         let pragma = |key| db.pragma_query_value(None, key, |row| row.get::<_, i64>(0));
+        let version = pragma("user_version")?;
         ensure!(
-            pragma("application_id")? == 0x4152544d && pragma("user_version")? == 1,
+            pragma("application_id")? == 0x4152544d && matches!(version, 1..=3),
             FormatSnafu { path }
         );
         blob::directory(&root.join("blobs"))?;
+        if version < 3 {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current =
+                tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+            ensure!(matches!(current, 1..=3), FormatSnafu { path: &path });
+            if current < 3 {
+                tx.execute_batch(include_str!("../migrations/003.sql"))?;
+                if current == 2 {
+                    tx.execute_batch(include_str!("../migrations/from_dependencies.sql"))?;
+                }
+            }
+            tx.commit()?;
+        }
         Ok(Self { root, db })
     }
 
@@ -350,6 +372,16 @@ impl Repository {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = lookup(&tx, id)?;
+        if let Some(owner) = tx
+            .query_row(
+                "SELECT artifact_id FROM artifact_files WHERE file_id=? LIMIT 1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return InUseSnafu { id, owner }.fail();
+        }
         tx.execute("DELETE FROM files WHERE id=?", [id])?;
         tx.commit()?;
         Ok(record)
@@ -461,24 +493,26 @@ impl Repository {
     /// for a metadata-only checkout and can be supplied by a later sync.
     pub fn restore_records(
         &mut self,
-        expected: &[FileRecord],
-        next: &[FileRecord],
+        expected: &Inventory,
+        next: &Inventory,
         mut downloads: std::collections::HashMap<String, tempfile::TempPath>,
         required: impl Fn(&FileRecord) -> bool,
     ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(records(&tx)? == expected, ConcurrentEditSnafu);
+        ensure!(artifact::inventory(&tx)? == *expected, ConcurrentEditSnafu);
+        next.validate()?;
         let mut old: std::collections::HashMap<_, _> =
-            expected.iter().map(|row| (&row.id, row)).collect();
+            expected.files.iter().map(|row| (&row.id, row)).collect();
         let required_hashes: std::collections::HashSet<_> = next
+            .files
             .iter()
             .filter(|row| required(row))
             .map(|row| &row.blake3)
             .collect();
         let mut seen = std::collections::HashMap::new();
-        for row in next {
+        for row in &next.files {
             row.validate()?;
             if let Some(previous) = seen.insert(&row.blake3, (&row.sha256, row.size)) {
                 ensure!(
@@ -501,6 +535,7 @@ impl Repository {
                     params![row.id,row.name,row.metadata,row.blake3,row.created_at,row.updated_at])?;
             }
         }
+        artifact::restore(&tx, &expected.artifacts, &next.artifacts)?;
         for id in old.keys() {
             tx.execute("DELETE FROM files WHERE id=?", [id])?;
         }
