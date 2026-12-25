@@ -194,7 +194,7 @@ def test_remote(remote, server, root):
 
     run("a", "init")
     id1 = run("a", "add", "-", data=b"original")
-    run("a", "add", "-", data=b"original")
+    id2 = run("a", "add", "-", data=b"original")
 
     def push():
         return json.loads(run("a", "push", remote, "--json"))
@@ -230,6 +230,12 @@ def test_remote(remote, server, root):
     run("b", "pull", remote)
     assert server.reads == 2
     assert run("a", "list", "--json") == run("b", "list", "--json")
+    group = run("a", "bundle", f"part={id1}", f"part={id2}")
+    assert push()["changed_blobs"] == 0
+    report = json.loads(run("c", "pull", remote, "--id", group, "--json"))
+    assert report["changed_blobs"] == 2 and report["artifacts"] == 1
+    assert run("c", "artifacts", "--json") == run("a", "artifacts", "--json")
+    run("a", "remove", group)
     run("a", "remove", id1)
     assert push()["changed_blobs"] == 0
     run("b", "pull", remote)

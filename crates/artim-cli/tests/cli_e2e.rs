@@ -198,7 +198,7 @@ fn exports_local_schemas() {
     let root = tmp.path();
     success(root, &["init"]);
     let db: serde_json::Value = serde_json::from_str(&success(root, &["schema", "db"])).unwrap();
-    assert_eq!(db["version"], 1);
+    assert_eq!(db["version"], 3);
     assert_eq!(db["tables"]["file_index"]["kind"], "view");
     assert_eq!(db["tables"]["files"]["columns"]["id"]["primary_key"], true);
     assert_eq!(
@@ -280,4 +280,47 @@ fn sync_files(remote: &str) {
         success(&a, &["list", "--json"]),
         success(&b, &["list", "--json"])
     );
+}
+
+#[test]
+fn bundle_without_a_primary_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    success(root, &["init"]);
+    let path = root.join("input");
+    std::fs::write(&path, b"abc").unwrap();
+    let add = || {
+        success(root, &["add", path.to_str().unwrap()])
+            .trim()
+            .to_owned()
+    };
+    let a = add();
+    let b = add();
+    let item = success(
+        root,
+        &[
+            "bundle",
+            &format!("part={a}"),
+            &format!("part={b}"),
+            "--metadata",
+            r#"{"step":30}"#,
+        ],
+    );
+    let id = item.trim();
+    assert!(id.starts_with("art_"));
+    let inspect = || {
+        serde_json::from_str::<serde_json::Value>(&success(root, &["inspect", id, "--json"]))
+            .unwrap()
+    };
+    assert_eq!(inspect()["files"].as_array().unwrap().len(), 2);
+    assert!(!artim(root, &["remove", &a]).status.success());
+    success(
+        root,
+        &["bundle", "--id", id, "--metadata", r#"{"step":40}"#],
+    );
+    assert_eq!(inspect()["metadata"]["step"], 40);
+    assert_eq!(inspect()["files"].as_array().unwrap().len(), 2);
+    success(root, &["remove", id]);
+    assert_eq!(success(root, &["artifacts", "--json"]).trim(), "[]");
+    success(root, &["verify", &a]);
 }

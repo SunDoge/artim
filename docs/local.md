@@ -39,9 +39,44 @@ successful add, update, get, verify and remove. Pass `--json` for the full
 record. Metadata must be a JSON object. Updates use JSON Merge Patch, so
 `{"width":null}` removes a key. An empty display name clears it.
 
+## Artifacts
+
+An artifact is a nonempty set of peers with an independent ID and JSON
+metadata. Names are optional for files and unnecessary for artifacts.
+For example, group two checkpoint shards and an optimizer state:
+
+```bash
+a=$(artim add shard-1.bin)
+b=$(artim add shard-2.bin)
+opt=$(artim add optimizer.bin)
+group=$(artim bundle shard="$a" shard="$b" optimizer="$opt" --metadata '{"step":100}')
+artim inspect "$group" --json
+artim sql "SELECT * FROM artifact_index WHERE metadata ->> 'step' >= 100"
+artim sql "SELECT artifact_id, role FROM artifact_files WHERE file_id = '$a'"
+artim bundle --id "$group" --metadata '{"validated":true}'
+```
+
+Each row in `artifact_files` links an artifact to a file by role. A role
+is a label with no path or ordering semantics. A role can repeat for
+different files. Each (role, file_id) pair must be unique in the set.
+Supplying members to `bundle --id` replaces the whole set. Omitting
+members preserves them. Metadata edits use JSON Merge Patch.
+
+Replacing a file affects every artifact referencing its ID in the next
+snapshot. To keep earlier checkpoints available in the current index,
+add changed files under new IDs. Removing an artifact leaves its files
+intact. Remove all references before deleting a file.
+
+Opening an older SQLite repository upgrades it locally. For experimental
+schema 2, each file with dependencies becomes a collection containing that
+file (role `file`) and its reachable dependencies with their original
+roles. Migrate the writer once and publish from it to share the generated
+IDs. Remote logs alone cannot reconstruct those experimental links.
+
 ## Local layout and invariants
 
-- `index.sqlite` uses [schema version 1](../crates/artim-core/migrations/001.sql).
+- `index.sqlite` uses [file tables](../crates/artim-core/migrations/001.sql) and
+  [artifact tables](../crates/artim-core/migrations/003.sql) (schema 3).
   Each addition creates a UUID in `files`. Replacing bytes preserves the ID
   and creation timestamp. `blobs` stores the length and both lowercase hex
   hashes once per distinct content. `file_index` joins the two tables.

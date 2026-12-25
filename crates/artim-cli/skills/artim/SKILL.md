@@ -31,6 +31,14 @@ artim inspect "$id" --json
 artim get "$id" "$output" --json
 ```
 
+## Retrieve a collection
+
+Use `artim artifacts --json` to find collections. Inspect the chosen
+`art_` ID with `artim inspect "$artifact" --json`. Each entry in `files`
+has a role and file_id. Roles can repeat. Fetch all members together with
+`artim pull "$remote" --id "$artifact" --json`, then export each file_id
+with `artim get` to a distinct destination. A file ID pulls only that file.
+
 ## Change and synchronize files
 
 Initialize a new offline repository with `artim init`. Changes take

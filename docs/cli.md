@@ -15,7 +15,10 @@ registry = "./repo"
 | `artim init [PATH]` | Create a repository |
 | `artim add FILE --metadata '{"step":10}'` | Import bytes and print a new file ID |
 | `artim list` | List files, sizes, names and metadata |
-| `artim inspect ID` | Inspect one record |
+| `artim bundle ROLE=FILE_ID ... [--metadata JSON]` | Create an artifact and print its ID |
+| `artim bundle --id ARTIFACT_ID [ROLE=FILE_ID ...] [--metadata JSON]` | Replace supplied membership and patch metadata |
+| `artim artifacts` | List artifacts |
+| `artim inspect ID` | Inspect a file or artifact |
 | `artim update ID --name NAME --file FILE` | Change the name or content while preserving the ID |
 | `artim update ID --metadata '{"step":20}'` | Apply a JSON Merge Patch |
 | `artim verify ID` | Verify size, SHA-256 and BLAKE3 |

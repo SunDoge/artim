@@ -4,6 +4,9 @@ Artim manages files and searchable JSON metadata in a local SQLite repository.
 It stores each distinct file once by BLAKE3 digest and syncs changes with
 Hugging Face, ModelScope, S3 or a separate directory.
 
+[Artifacts](docs/local.md#artifacts) group related files by role. A single
+file can belong to several artifacts, each with its own metadata.
+
 ## Install
 
 Install Artim with mise. The GitHub backend selects the archive for your OS and

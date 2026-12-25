@@ -254,3 +254,78 @@ fn open_or_init_preserves_invalid_index() {
     assert!(Repository::open_or_init(tmp.path()).is_err());
     assert_eq!(fs::read(path).unwrap(), b"not a database");
 }
+
+#[test]
+fn artifacts_are_peer_collections_with_shared_members() -> artim_core::Result<()> {
+    use artim_core::Member;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(tmp.path())?;
+    let a = repo.add_bytes(b"a", json!({}))?;
+    let b = repo.add_bytes(b"b", json!({}))?;
+    let ma = Member::new("shard", &a.id);
+    let mb = Member::new("shard", &b.id);
+    let item = repo.create_artifact(json!({"step":1}), [ma.clone(), mb.clone()])?;
+    let other = repo.create_artifact(json!({"step":2}), [ma.clone()])?;
+    assert_eq!(repo.get(&a.id)?, a);
+    assert_eq!(repo.artifacts()?.len(), 2);
+    let found = repo.query_artifacts(
+        "SELECT * FROM artifact_index WHERE metadata ->> 'step' >= ?",
+        [2],
+    )?;
+    assert_eq!(found.as_slice(), std::slice::from_ref(&other));
+    assert_eq!(
+        repo.query("SELECT count(*) FROM artifact_files WHERE role='shard'")?
+            .rows[0][0],
+        3
+    );
+    assert!(repo.create_artifact(json!({}), []).is_err());
+    assert!(
+        repo.create_artifact(json!({}), [ma.clone(), ma.clone()])
+            .is_err()
+    );
+    assert!(
+        repo.update_artifact(
+            &item.id,
+            json!({"step":3}),
+            Some(vec![Member::new("shard", "missing")])
+        )
+        .is_err()
+    );
+    assert_eq!(repo.artifact(&item.id)?, item);
+    let edited = repo.update_artifact(&item.id, json!({"step":3}), Some(vec![mb]))?;
+    assert_eq!(edited.metadata["step"], 3);
+    assert_eq!(edited.created_at, item.created_at);
+    assert!(matches!(repo.remove(&a.id), Err(Error::InUse { .. })));
+    repo.remove_artifact(&other.id)?;
+    assert_eq!(repo.get(&a.id)?, a);
+    repo.remove(&a.id)?;
+    assert_eq!(repo.get(&b.id)?, b);
+    Ok(())
+}
+
+#[test]
+fn migrate_previous_links_to_artifact_members() -> artim_core::Result<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(tmp.path())?;
+    let a = repo.add_bytes(b"a", json!({"step":7}))?;
+    let b = repo.add_bytes(b"b", json!({}))?;
+    drop(repo);
+    let db = Connection::open(tmp.path().join("index.sqlite"))?;
+    db.execute_batch("DROP VIEW artifact_index; DROP TABLE artifact_files; DROP TABLE artifacts;
+        CREATE TABLE file_dependencies(file_id TEXT,role TEXT,dependency_id TEXT); PRAGMA user_version=2;")?;
+    db.execute(
+        "INSERT INTO file_dependencies VALUES(?,'config',?)",
+        [&a.id, &b.id],
+    )?;
+    drop(db);
+    let repo = Repository::open(tmp.path())?;
+    let items = repo.artifacts()?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].metadata, a.metadata);
+    assert_eq!(items[0].files.len(), 2);
+    assert_eq!(items[0].files[0].file_id, b.id);
+    assert_eq!(repo.get(&a.id)?, a);
+    assert_eq!(repo.get(&b.id)?, b);
+    assert!(!repo.schema()?.tables.contains_key("file_dependencies"));
+    Ok(())
+}

@@ -18,7 +18,14 @@ struct Manifest {
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Change {
     Put(FileRecord),
-    Delete { id: String },
+    Artifact(Artifact),
+    #[serde(rename = "delete_artifact")]
+    DeleteArtifact {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
 }
 
 fn segment_key(part: &FileRef) -> String {
@@ -59,6 +66,7 @@ pub(super) struct View {
     head: Option<Head>,
     segments: Vec<FileRef>,
     pub rows: BTreeMap<String, FileRecord>,
+    pub artifacts: BTreeMap<String, Artifact>,
 }
 
 impl View {
@@ -70,8 +78,15 @@ impl View {
         Ok(view)
     }
 
-    pub fn matches(&self, rows: &[FileRecord]) -> bool {
-        self.rows.len() == rows.len() && rows.iter().all(|r| self.rows.get(&r.id) == Some(r))
+    pub fn matches(&self, inventory: &Inventory) -> bool {
+        let rows = &inventory.files;
+        self.artifacts.len() == inventory.artifacts.len()
+            && inventory
+                .artifacts
+                .iter()
+                .all(|a| self.artifacts.get(&a.id) == Some(a))
+            && self.rows.len() == rows.len()
+            && rows.iter().all(|r| self.rows.get(&r.id) == Some(r))
     }
 
     pub async fn advance(
@@ -116,6 +131,13 @@ impl View {
                         row.validate()?;
                         self.rows.insert(row.id.clone(), row);
                     }
+                    Change::Artifact(item) => {
+                        item.validate()?;
+                        self.artifacts.insert(item.id.clone(), item);
+                    }
+                    Change::DeleteArtifact { id } => {
+                        ensure!(self.artifacts.remove(&id).is_some(), InvalidSnafu { id });
+                    }
                     Change::Delete { id } => {
                         ensure!(self.rows.remove(&id).is_some(), InvalidSnafu { id });
                     }
@@ -132,16 +154,35 @@ impl View {
         mut self,
         cache: &LocalStore,
         out: &LocalStore,
-        rows: &[FileRecord],
+        inventory: &Inventory,
     ) -> Result<FileDelta> {
         let mut files = BTreeMap::new();
         let mut buf = Vec::new();
-        let puts = rows
+        let puts = inventory
+            .files
             .iter()
             .filter(|&row| self.rows.remove(&row.id).as_ref() != Some(row))
             .collect::<Vec<_>>();
         let deletes = self.rows.into_keys().map(|id| Change::Delete { id });
-        for change in puts.into_iter().cloned().map(Change::Put).chain(deletes) {
+        let artifacts = inventory
+            .artifacts
+            .iter()
+            .filter(|a| self.artifacts.remove(&a.id).as_ref() != Some(a))
+            .cloned()
+            .map(Change::Artifact)
+            .collect::<Vec<_>>();
+        let dropped = self
+            .artifacts
+            .into_keys()
+            .map(|id| Change::DeleteArtifact { id });
+        for change in puts
+            .into_iter()
+            .cloned()
+            .map(Change::Put)
+            .chain(deletes)
+            .chain(artifacts)
+            .chain(dropped)
+        {
             let mut line = serde_json::to_vec(&change).context(JsonSnafu { key: "file change" })?;
             line.push(b'\n');
             ensure!(line.len() <= MAX_SEGMENT_BYTES, TooLargeSnafu);
